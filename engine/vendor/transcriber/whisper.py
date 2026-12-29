@@ -1,10 +1,13 @@
+import os
 import shutil
+import tempfile
 import threading
 from pathlib import Path
 
 from faster_whisper import WhisperModel
 
 from engine.vendor.decorators.timeit import timeit
+from engine.vendor.downloaders.common import run_ffmpeg_cancellable
 from engine.vendor.exceptions.task import (
     TaskCancelledError,
     TranscriberRetiredError,
@@ -29,6 +32,41 @@ from engine.vendor.utils.logger import get_logger
  Size of the model to use (tiny, tiny.en, base, base.en, small, small.en, distil-small.en, medium, medium.en, distil-medium.en, large-v1, large-v2, large-v3, large, distil-large-v2, distil-large-v3, large-v3-turbo, or turbo
 '''
 logger=get_logger(__name__)
+
+
+def _decode_audio_16k(file_path: str, cancel_event: threading.Event = None):
+    """Decode any media file to a 16kHz mono float32 numpy array via ffmpeg.
+
+    WORKAROUND (site-specific, see engine/VENDOR.md): faster-whisper 1.2.1's
+    ``decode_audio`` calls ``av.open(..., metadata_errors="ignore")``, which
+    the site's locked PyAV 19 rejects (upstream VideoNote-MCP pins av==18,
+    where the kwarg exists). ``WhisperModel.transcribe`` accepts a 16kHz
+    float32 ndarray directly, so decode with ffmpeg here instead of going
+    through PyAV. Cancellation stays coarse (the ffmpeg run is cancellable,
+    the decode itself is one bounded step) — same granularity as upstream's
+    internal decode.
+    """
+    import numpy as np
+
+    fd, tmp_path = tempfile.mkstemp(suffix=".16k.f32")
+    os.close(fd)
+    try:
+        run_ffmpeg_cancellable(
+            ["ffmpeg", "-y", "-i", file_path,
+             "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "1", "-ar", "16000",
+             tmp_path],
+            cancel_event=cancel_event,
+            timeout=3600,
+            output_path=tmp_path,
+            require_nonzero=True,
+        )
+        return np.fromfile(tmp_path, dtype=np.float32)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
 
 # 历史遗留：之前用 modelscope 下载到自定义目录然后把路径传给 WhisperModel。
 # 但 faster-whisper 1.1.1 的 download_model（utils.py:76）逻辑是：
@@ -214,6 +252,7 @@ class WhisperTranscriber(Transcriber):
         self,
         file_path: str,
         cancel_event: threading.Event = None,
+        language: str = None,
     ) -> TranscriptResult:
         # fast-whisper 模型非线程安全：共享单例上串行化转写（正确性优先于该步骤并行度）。
         # 锁须覆盖 transcribe 调用和 segments 生成器迭代（生成器同样读取共享模型）。
@@ -241,7 +280,13 @@ class WhisperTranscriber(Transcriber):
                 # try/finally **内部**：取消时也要走 finally 重挂空闲回收计时器，
                 # 否则模型已重新加载却没有任何回调回收它（评审 Standards 1）。
                 check_cancel(cancel_event)
-                segments_raw, info = self.model.transcribe(file_path)
+                # WORKAROUND: decode via ffmpeg and hand the ndarray to
+                # WhisperModel.transcribe (av-19 rejects the metadata_errors
+                # kwarg faster-whisper 1.2.1 passes to av.open; see
+                # _decode_audio_16k).
+                audio = _decode_audio_16k(file_path, cancel_event=cancel_event)
+                check_cancel(cancel_event)
+                segments_raw, info = self.model.transcribe(audio, language=language)
                 check_cancel(cancel_event)
 
                 segments = []

@@ -92,6 +92,7 @@ class GroqTranscriber(Transcriber, ABC):
         self,
         file_path: str,
         cancel_event: threading.Event = None,
+        language: str = None,
     ) -> TranscriptResult:
         check_cancel(cancel_event)
         file_size = os.path.getsize(file_path)
@@ -109,11 +110,15 @@ class GroqTranscriber(Transcriber, ABC):
         model = self._model
         try:
             with open(filename, "rb") as file:
-                transcription = client.audio.transcriptions.create(
-                    file=(filename, file.read()),
-                    model=model,
-                    response_format="verbose_json",
-                )
+                kwargs = {
+                    "file": (filename, file.read()),
+                    "model": model,
+                    "response_format": "verbose_json",
+                }
+                if language:
+                    # site addition: JobConfig.language passthrough (ISO-639-1)
+                    kwargs["language"] = language
+                transcription = client.audio.transcriptions.create(**kwargs)
             check_cancel(cancel_event)
             segments = []
 

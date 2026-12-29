@@ -145,20 +145,24 @@ def transcribe(
         if cfg.transcriber == "groq":
             transcriber = _build_groq(cfg)
             try:
-                result = transcriber.transcript(media_path, cancel_event=cancel_event)
+                result = transcriber.transcript(
+                    media_path, cancel_event=cancel_event, language=cfg.language
+                )
             finally:
                 transcriber.close()
         elif cfg.transcriber == "faster-whisper":
             transcriber = _build_whisper(cfg)
-            result = transcriber.transcript(media_path, cancel_event=cancel_event)
+            result = transcriber.transcript(
+                media_path, cancel_event=cancel_event, language=cfg.language
+            )
         else:
             raise EngineConfigError(
                 f"未知转写引擎 {cfg.transcriber!r}（支持 faster-whisper / groq）"
             )
 
-    if result is None or not result.segments:
-        raise EngineConfigError("转写结果为空（无 segments）")
-
+    # An empty segment list is a legitimate ASR outcome (music-only / silent
+    # sources); the engine stays mechanical and persists what it got — the
+    # worker decides whether an empty transcript fails the job.
     cfg.gen_dir.mkdir(parents=True, exist_ok=True)
     write_text_atomic(cfg.gen_dir / "transcript.json", to_json(result))
     write_text_atomic(cfg.gen_dir / "transcript.srt", to_srt(result.segments))
