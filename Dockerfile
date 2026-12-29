@@ -14,7 +14,9 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 WORKDIR /app
 
 # Dependency layer: re-syncs only when the lockfile changes.
-COPY pyproject.toml uv.lock README.md ./
+# alembic.ini lives at the repo root (script_location=backend/alembic is
+# relative to the workdir); the entrypoint needs it when backend/alembic exists.
+COPY pyproject.toml uv.lock README.md alembic.ini ./
 RUN uv sync --frozen --no-install-project
 
 # Application code (engine + backend packages).
