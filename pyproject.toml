@@ -1,0 +1,59 @@
+[project]
+name = "videonote-site"
+version = "0.1.0"
+description = "Video in, text + keyframes + notes + PPT out. Multi-user web service around the VideoNote-MCP pipeline engine."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+
+dependencies = [
+    # web
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.2",
+    "pyjwt>=2.8",
+    "argon2-cffi>=23.1",
+    # db + queue
+    "sqlalchemy>=2.0.30",
+    "psycopg[binary]>=3.1",
+    "alembic>=1.13",
+    "rq>=1.16",
+    "redis>=5.0",
+    # engine: vendored pipeline from VideoNote-MCP (see engine/VENDOR.md once WP-1 lands)
+    "yt-dlp>=2025.3.31",
+    "faster-whisper>=1.2.0",
+    "openai>=1.70.0",
+    "youtube-transcript-api>=1.0.0",
+    "ffmpeg-python>=0.2.0",
+    "pillow>=11",
+    "requests>=2.32.3",
+    "httpx>=0.28.1",
+    "python-dotenv>=1.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+include = ["engine/**", "backend/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests", "engine/tests"]
+markers = [
+    "integration: real model/network runs; skipped unless VNS_RUN_INTEGRATION=1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
