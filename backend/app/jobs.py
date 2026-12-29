@@ -139,6 +139,9 @@ def ensure_job_dirs(job_id: str) -> Path:
 
 
 def check_quota(user: User) -> None:
+    # MVP: read-then-write check. Two truly concurrent creations could both
+    # pass; atomic deduction (conditional UPDATE ... WHERE quota_used <
+    # quota_jobs) is WP-9 hardening per the plan.
     if user.quota_used >= user.quota_jobs:
         raise HTTPException(
             status_code=403,
