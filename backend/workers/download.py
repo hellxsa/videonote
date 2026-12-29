@@ -125,9 +125,9 @@ def stage_download(job_id: str, cfg: JobConfig, cancel_event: threading.Event) -
             _validate_upload(job, cfg, session)
         else:
             _download_url(job, cfg, cancel_event, session)
-        # WP-3 parks jobs here: no stage starts at DOWNLOADING yet (WP-4 adds
-        # transcribe). Say so clearly for the API/UI consumers.
-        job.status_message = "download complete; transcription lands in WP-4"
+        # The transcribe stage (WP-4) starts at DOWNLOADING; the sweeper's
+        # stale reclaim advances the job to it.
+        job.status_message = "download complete"
         session.commit()
         # Stage boundary: if the API cancelled mid-stage, stop cooperatively.
         check_cancel(cancel_event)

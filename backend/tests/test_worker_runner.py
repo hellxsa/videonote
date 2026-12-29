@@ -1,10 +1,13 @@
 """Stage runner tests: stage matching, status flips, failure and cancel paths.
 
 No network, no Redis: STAGES is monkeypatched with stub stage functions and
-the DB is the per-test SQLite file from conftest.
+the DB is the per-test SQLite file from conftest. The WP-4 stage-selection
+test runs the REAL STAGES with the engine facade stubbed inside the stage
+module; the WP-5 counterparts live in test_worker_frames.py.
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -13,10 +16,12 @@ import pytest
 from backend.app import db as db_mod
 from backend.app.models import Job, JobStatus
 from backend.workers import runner
+from backend.workers import transcribe as transcribe_mod
 from backend.workers.runner import Stage
 from engine.config import JobConfig
 from engine.errors import EngineError
 from engine.vendor.exceptions.task import TaskCancelledError
+from engine.vendor.models.transcriber_model import TranscriptResult, TranscriptSegment
 
 
 def _get(job_id: str) -> Job:
@@ -183,3 +188,93 @@ def test_cancel_watcher_sets_event_mid_stage(make_job, monkeypatch):
     assert not t.is_alive()  # graceful stop, no hang
     assert observed == {"woke": True, "set": True}
     assert _get(job_id).status is JobStatus.CANCELLED
+
+
+# ---------------------------------------------------------------------------
+# WP-4: the real STAGES list picks the transcribe stage for a DOWNLOADING
+# job, with the engine facade stubbed inside the stage module (no model).
+# The WP-5 counterparts (frames selection, resume, stage order) live in
+# test_worker_frames.py, landing with that stage.
+# ---------------------------------------------------------------------------
+
+
+def _write_raw_media(job_id: str, data_dir, name: str = "media.mp4") -> None:
+    raw = data_dir / "jobs" / job_id / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    (raw / name).write_bytes(b"media-bytes" * 16)
+
+
+def _stub_transcribe(monkeypatch, *, raw=None):
+    """Record (cfg, source) and write the three transcript artifacts."""
+    seen: list[tuple] = []
+
+    def fake_transcribe(cfg, source, cancel_event=None):
+        seen.append((cfg, source))
+        cfg.gen_dir.mkdir(parents=True, exist_ok=True)
+        segments = [{"start": 0.0, "end": 1.0, "text": "hello"}]
+        (cfg.gen_dir / "transcript.json").write_text(
+            json.dumps({"language": "en", "full_text": "hello", "segments": segments}),
+            encoding="utf-8",
+        )
+        (cfg.gen_dir / "transcript.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nhello\n", encoding="utf-8"
+        )
+        (cfg.gen_dir / "transcript.vtt").write_text(
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n", encoding="utf-8"
+        )
+        return TranscriptResult(
+            language="en",
+            full_text="hello",
+            segments=[TranscriptSegment(start=0.0, end=1.0, text="hello")],
+            raw=raw,
+        )
+
+    monkeypatch.setattr(transcribe_mod, "transcribe", fake_transcribe)
+    return seen
+
+
+def test_runner_picks_transcribe_for_downloading_job(make_job, monkeypatch, data_dir):
+    job_id = make_job(status=JobStatus.DOWNLOADING)
+    _write_raw_media(job_id, data_dir)
+    seen = _stub_transcribe(
+        monkeypatch, raw={"source": "platform_subtitles", "path": "x"}
+    )
+
+    runner.process_job(job_id)
+
+    assert len(seen) == 1
+    assert _get(job_id).status is JobStatus.TRANSCRIBING
+    assert "transcription complete" in _get(job_id).status_message
+
+
+def test_parked_downloading_job_with_transcript_skips_asr(
+    make_job, monkeypatch, data_dir
+):
+    # The parked-corpus scenario: a job already at DOWNLOADING whose
+    # transcript.json survived (crash after transcription, before frames).
+    # Transcribe is picked fresh (flip) but skips the engine entirely.
+    job_id = make_job(status=JobStatus.DOWNLOADING)
+    _write_raw_media(job_id, data_dir)
+    gen = data_dir / "jobs" / job_id / "gen"
+    gen.mkdir(parents=True)
+    (gen / "transcript.json").write_text(
+        json.dumps(
+            {
+                "language": "en",
+                "full_text": "hi",
+                "segments": [{"start": 0.0, "end": 1.0, "text": "hi"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def boom(*args, **kwargs):
+        raise AssertionError("engine must not run when transcript.json is valid")
+
+    monkeypatch.setattr(transcribe_mod, "transcribe", boom)
+    runner.process_job(job_id)
+
+    assert _get(job_id).status is JobStatus.TRANSCRIBING
+    # Skip path regenerated the missing siblings and registered all three.
+    assert (gen / "transcript.srt").is_file()
+    assert (gen / "transcript.vtt").is_file()
