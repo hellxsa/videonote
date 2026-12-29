@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -159,6 +159,25 @@ class UrlJobRequest(BaseModel):
     url: str
 
 
+_UPLOAD_CHUNK = 1024 * 1024
+
+
+class _FileTooLarge(Exception):
+    """Raised mid-stream when an upload passes settings.max_upload_bytes."""
+
+
+def sanitize_filename(raw_name: str) -> str:
+    """Reduce a client-supplied filename to a safe basename.
+
+    Path separators (both styles) and control characters are removed, so
+    ``../../etc/passwd.mp4`` can only ever land inside the job's raw/ dir as
+    ``passwd.mp4``. The extension survives for the whitelist check.
+    """
+    name = raw_name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(ch for ch in name if ch.isprintable())
+    return name.strip()
+
+
 @router.post("/url", status_code=201)
 def create_url_job(
     body: UrlJobRequest, user: CurrentUser, session: DbSession
@@ -184,6 +203,77 @@ def create_url_job(
         # true. If enqueue fails the job would sit PENDING forever with no
         # worker ever claiming it, so we delete the row (and refund the quota)
         # and report 502 — nothing started, the client may retry safely.
+        discard_job(session, user, job, remove_files=True)
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "queue_unavailable",
+                "message": (
+                    "The job queue is unavailable right now. "
+                    "Nothing was started; please try again."
+                ),
+            },
+        ) from None
+    return {"job_id": job.id}
+
+
+@router.post("/upload", status_code=201)
+async def create_upload_job(
+    file: Annotated[UploadFile, File()], user: CurrentUser, session: DbSession
+) -> dict:
+    filename = sanitize_filename(file.filename or "")
+    if not filename:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_filename", "message": "The upload has no usable file name."},
+        )
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "unsupported_extension",
+                "message": (
+                    f"File type '.{ext}' is not supported. Allowed: "
+                    + ", ".join(sorted(UPLOAD_EXTENSIONS))
+                    + "."
+                ),
+            },
+        )
+    check_quota(user)
+
+    job = Job(user_id=user.id, source_type=SourceType.UPLOAD, source_ref=filename)
+    user.quota_used += 1
+    session.add(job)
+    session.commit()
+
+    base = ensure_job_dirs(job.id)
+    dest = base / "raw" / filename
+    total = 0
+    try:
+        # Stream to disk in chunks, enforcing the byte cap WHILE streaming:
+        # an oversized upload is aborted mid-flight, never fully buffered.
+        with dest.open("wb") as out:
+            while chunk := await file.read(_UPLOAD_CHUNK):
+                total += len(chunk)
+                if total > settings.max_upload_bytes:
+                    raise _FileTooLarge()
+                out.write(chunk)
+    except _FileTooLarge:
+        # Same design choice as the URL path: a job that never made it to
+        # the queue must not survive. Partial file, dirs, row and quota go.
+        discard_job(session, user, job, remove_files=True)
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "code": "file_too_large",
+                "message": f"File exceeds the {settings.max_upload_bytes} byte upload limit.",
+            },
+        ) from None
+
+    try:
+        queue.enqueue("process_job", job.id)
+    except Exception:
         discard_job(session, user, job, remove_files=True)
         raise HTTPException(
             status_code=502,
