@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,6 +28,17 @@ class Settings(BaseSettings):
     # Douyin/Xiaohongshu/Kuaishou need login state and are out of scope for a
     # public site.
     supported_url_platforms: tuple[str, ...] = ("youtube", "bilibili", "generic")
+
+    # Transcription (WP-4). Values flow into engine JobConfig via
+    # backend.workers.config.build_job_config; the engine validates the
+    # transcriber/device values at stage run (EngineConfigError -> FAILED with
+    # error_code engine_config), so invalid settings surface as a clear job
+    # failure rather than a boot crash.
+    transcriber: str = "faster-whisper"  # "faster-whisper" | "groq"
+    whisper_model: str = "small"
+    whisper_device: str = "auto"  # "auto" | "cpu" | "cuda" | "mps"
+    # Secret: repr=False keeps it out of repr()/tracebacks; never log it.
+    groq_api_key: str = Field(default="", repr=False)
 
 
 settings = Settings()
