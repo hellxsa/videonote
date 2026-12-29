@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -37,10 +38,18 @@ def _make_speech_wav(out_path: Path) -> str:
     """Return the generation method used: 'say' or 'sine'."""
     if shutil.which("say"):
         aiff = out_path.with_suffix(".aiff")
-        subprocess.run(
-            ["say", "-o", str(aiff), "Hello world. This is a speech recognition test."],
-            check=True, capture_output=True, timeout=60,
-        )
+        sentence = "Hello world. This is a speech recognition test."
+        for voice_args in (["-v", "Samantha", "-r", "150"], []):
+            try:
+                subprocess.run(
+                    ["say", *voice_args, "-o", str(aiff), sentence],
+                    check=True, capture_output=True, timeout=60,
+                )
+                break
+            except subprocess.CalledProcessError:
+                continue
+        else:
+            raise RuntimeError("say failed to synthesize speech")
         subprocess.run(
             ["ffmpeg", "-y", "-i", str(aiff), "-ar", "16000", "-ac", "1", str(out_path)],
             check=True, capture_output=True, timeout=60,
@@ -65,6 +74,9 @@ def test_transcribe_tiny_cpu_structure(tmp_path, integration_gate, capsys):
         transcriber="faster-whisper",
         whisper_model="tiny",
         whisper_device="cpu",
+        # stable temp cache so repeated integration runs don't re-download
+        # the ~75MB tiny model (still tiny-only, nothing larger)
+        model_dir=Path(tempfile.gettempdir()) / "videonote-integration-models",
     )
     start = time.perf_counter()
     result = transcribe(cfg, str(wav))
@@ -82,6 +94,6 @@ def test_transcribe_tiny_cpu_structure(tmp_path, integration_gate, capsys):
 
     with capsys.disabled():
         print(
-            f"\nPERF: faster-whisper tiny on CPU, {method}-generated ~3s wav, "
+            f"\nPERF: faster-whisper tiny on CPU, {method}-generated short wav, "
             f"transcribe wall time = {elapsed:.2f}s, segments = {len(result.segments)}"
         )
