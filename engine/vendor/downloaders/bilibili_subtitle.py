@@ -20,7 +20,6 @@ from typing import List, Optional
 from engine.vendor.downloaders.common import public_get_retry
 from engine.vendor.exceptions.task import TaskCancelledError, check_cancel
 from engine.vendor.models.transcriber_model import TranscriptResult, TranscriptSegment
-from engine.vendor.services.cookie_manager import CookieConfigManager
 from engine.vendor.utils.logger import get_logger
 from engine.vendor.utils.url_parser import (
     extract_bilibili_p_number,
@@ -40,8 +39,11 @@ UA = (
 class BilibiliSubtitleFetcher:
     """通过 B 站官方 API 直拉字幕。"""
 
-    def __init__(self):
-        self._cookie = CookieConfigManager().get("bilibili") or ""
+    def __init__(self, cookie: str = ""):
+        # NEUTRALIZED：上游读 CookieConfigManager（VIDEONOTE_CONFIG_DIR/
+        # downloader.json）。站点显式传 cookie（MVP 公开视频可为空；
+        # B 站 AI 字幕需 SESSDATA 登录态，无 cookie 时降级 ASR）。
+        self._cookie = cookie or ""
 
     def _headers(self) -> dict:
         h = {

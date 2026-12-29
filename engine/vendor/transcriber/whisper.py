@@ -24,7 +24,6 @@ from engine.vendor.utils.env_checker import (
     is_torch_installed,
 )
 from engine.vendor.utils.logger import get_logger
-from engine.vendor.utils.path_helper import get_model_dir
 
 '''
  Size of the model to use (tiny, tiny.en, base, base.en, small, small.en, distil-small.en, medium, medium.en, distil-medium.en, large-v1, large-v2, large-v3, large, distil-large-v2, distil-large-v3, large-v3-turbo, or turbo
@@ -47,7 +46,17 @@ class WhisperTranscriber(Transcriber):
             device: str = 'cpu',
             compute_type: str = None,
             cpu_threads: int = 1,
+            model_dir: str = None,
     ):
+        # NEUTRALIZED：上游经 path_helper.get_model_dir("whisper") 读
+        # VIDEONOTE_MODEL_DIR 环境变量并 mkdir（全局单用户假设）。站点要求
+        # 显式模型缓存目录（JobConfig 派生），缺省直接报错而不是猜一个全局路径。
+        if not model_dir:
+            raise ValueError(
+                "WhisperTranscriber 需要显式 model_dir（whisper 模型缓存目录）；"
+                "站点经 engine.config.JobConfig 派生传入，不再读 VIDEONOTE_MODEL_DIR"
+            )
+        self.model_dir = model_dir
         if device == 'cpu' or device is None:
             self.device = 'cpu'
         else:
@@ -80,7 +89,7 @@ class WhisperTranscriber(Transcriber):
         # 尺寸切换退役标记（见 retire()）：与「空闲卸载」区分，退役实例不得自愈重建
         self._retired = False
 
-        self.model = self._load_model_with_purge(model_size, get_model_dir("whisper"))
+        self.model = self._load_model_with_purge(model_size, model_dir)
 
     def _load_model_with_purge(self, model_size: str, model_dir: str) -> WhisperModel:
         """加载模型；cache 损坏时清理后重下一次（#124 B18 / #145 B6）。
@@ -218,28 +227,15 @@ class WhisperTranscriber(Transcriber):
             # 与 funasr 的 _ensure_model() 同款设计：用到才建，把致命错误降级为一次重载。
             if self.model is None:
                 if getattr(self, "_retired", False):
-                    # 尺寸切换退役（不是空闲卸载）：既不能按旧尺寸自愈重建（会生成
-                    # 脱离 provider 注册表、空闲扫描看不到的「游离模型」），也不能
-                    # 静默改用**不同尺寸**的注册实例（会让本任务结果挂到旧尺寸的缓存
-                    # 键上，污染后续缓存命中）。只有同尺寸的受管实例才可安全转交。
-                    from engine.vendor.transcriber.transcriber_provider import (
-                        get_current_whisper_transcriber,
-                    )
-
-                    current = get_current_whisper_transcriber()
-                    if (
-                        current is not None
-                        and current is not self
-                        and getattr(current, "model_size", None) == self.model_size
-                    ):
-                        logger.info("退役实例转交同尺寸注册实例 (%s)", self.model_size)
-                        return current.transcript(file_path, cancel_event)
+                    # 尺寸切换退役（不是空闲卸载）：不能按旧尺寸自愈重建，也不能
+                    # 静默改用不同尺寸的实例。上游在此转交给 transcriber_provider
+                    # 的同尺寸注册实例——站点没有 provider 注册表（每任务独立
+                    # 实例），该转交路径已裁剪，退役即失败重试。
                     raise TranscriberRetiredError(
-                        f"模型实例已因切换尺寸退役，且当前无同尺寸（{self.model_size}）"
-                        "受管实例可转交；为避免混用模型尺寸，请重试该任务"
+                        f"模型实例已退役（model_size={self.model_size}），请重试该任务"
                     )
                 logger.info("模型已被空闲释放卸载，按原尺寸重建")
-                self.model = self._load_model_with_purge(self.model_size, get_model_dir("whisper"))
+                self.model = self._load_model_with_purge(self.model_size, self.model_dir)
             try:
                 # 重建模型可能耗时数秒，期间任务可能已被取消。检查必须放在
                 # try/finally **内部**：取消时也要走 finally 重挂空闲回收计时器，
@@ -274,21 +270,11 @@ full_text=" ".join(seg.text for seg in segments).strip(),
                 logger.error(f"转写失败：{e}")
                 raise
             finally:
-                # GPU 用完就重置空闲释放计时器（见 transcriber_provider.schedule_gpu_idle_release）：
-                # 空闲超时后卸载模型、归还显存，避免常驻挤压其它 GPU 应用。CPU 无显存可释放，
-                # 不挂计时器。延迟导入避免与 transcriber_provider 形成循环依赖。
-                # 用 getattr 取值：本类实例可能未经 __init__ 构造（测试用 object.__new__ 覆盖
-                # transcript() 的组装语义），裸读 self.device 会在 finally 里抛 AttributeError
-                # 并顶掉 return —— 那是回归。
-                if getattr(self, "device", None) == "cuda":
-                    try:
-                        from engine.vendor.transcriber.transcriber_provider import (
-                            schedule_gpu_idle_release,
-                        )
-
-                        schedule_gpu_idle_release()
-                    except Exception:  # noqa: BLE001 —— 计时器失败不影响转写结果
-                        pass
+                # NEUTRALIZED/CUT：上游在此调 transcriber_provider.schedule_gpu_idle_release
+                # （全局 GPU 空闲回收注册表，import 链拉入 kuaishou/bcut/funasr/mlx
+                # 转写器）。站点每任务独立实例、无注册表，该路径整体裁剪；
+                # 模型释放由调用方（facade / worker）负责。
+                pass
 
 
     def close(self) -> None:
@@ -305,4 +291,3 @@ full_text=" ".join(seg.text for seg in segments).strip(),
         """
         self._retired = True
         self.model = None
-

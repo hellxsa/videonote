@@ -5,7 +5,6 @@ from typing import Optional, Union
 from engine.vendor.enmus.note_enums import DownloadQuality
 from engine.vendor.models.notes_model import AudioDownloadResult
 from engine.vendor.models.transcriber_model import TranscriptResult
-from engine.vendor.utils.path_helper import get_data_dir
 
 QUALITY_MAP = {
     "fast": "32",
@@ -15,9 +14,10 @@ QUALITY_MAP = {
 
 
 class Downloader(ABC):
-    def __init__(self):
-        # 与各下载器 download() 的 get_data_dir() 兜底同值（vendored 旧 DATA_DIR env 已废弃）
-        self.cache_data = get_data_dir()
+    # NEUTRALIZED：上游 __init__ 经 path_helper.get_data_dir() 读
+    # VIDEONOTE_DATA_DIR 并 mkdir（import/构造期全局副作用）。站点各下载器
+    # 的 download()/download_video() 必须显式传 output_dir（缺省即报错），
+    # 基类不再持有任何全局数据目录。
 
     @abstractmethod
     def download(self, video_url: str, output_dir: str = None,

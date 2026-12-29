@@ -6,7 +6,6 @@ from engine.vendor.decorators.timeit import timeit
 from engine.vendor.downloaders.common import run_ffmpeg_cancellable
 from engine.vendor.exceptions.task import TaskCancelledError, check_cancel
 from engine.vendor.models.transcriber_model import TranscriptResult, TranscriptSegment
-from engine.vendor.services.provider import ProviderService
 from engine.vendor.transcriber.base import Transcriber
 from engine.vendor.utils.logger import get_logger
 from engine.vendor.utils.openai_client import build_openai_client
@@ -15,10 +14,11 @@ logger = get_logger(__name__)
 import tempfile
 
 import ffmpeg
-from dotenv import load_dotenv
 
-if not os.environ.get("VIDEONOTE_DATA_DIR"):
-    load_dotenv()
+# NEUTRALIZED：上游在 import 期条件执行 load_dotenv()（读 CWD .env，全局副作用），
+# 并经 ProviderService 从 SQLite 查 groq 供应商的 api_key/base_url，模型名读
+# GROQ_TRANSCRIBER_MODEL 环境变量。站点三条路径全部中性化：API 凭据与模型名
+# 经构造参数显式传入（JobConfig.groq），不读 env、不碰 DB、不加载 .env。
 MAX_SIZE_MB = 18
 MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024
 def compress_audio(
@@ -61,6 +61,31 @@ def compress_audio(
 
 class GroqTranscriber(Transcriber, ABC):
 
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://api.groq.com/openai/v1",
+        model: str = "whisper-large-v3",
+        proxy_url: str | None = None,
+    ):
+        # build_openai_client 会校验 api_key 非空（空 key 会抛天书般的
+        # `Illegal header value b'Bearer '`）；proxy_url 显式注入（上游读全局代理配置）。
+        self._client = build_openai_client(
+            api_key=api_key,
+            base_url=base_url,
+            key_label="Groq 转写引擎的 API Key",
+            proxy_url=proxy_url,
+        )
+        self._model = model
+
+    def close(self) -> None:
+        """释放底层 HTTP 客户端（连接池/fd）。幂等。"""
+        client = getattr(self, "_client", None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 —— 释放失败不影响转写结果
+                pass
 
     @timeit
     def transcript(
@@ -77,25 +102,11 @@ class GroqTranscriber(Transcriber, ABC):
             temp_file = file_path
             logger.info(f"压缩完成，临时路径：{file_path}")
         check_cancel(cancel_event)
-        # 按名称查找（#127 B1）：CLI providers add 强制 uuid id，硬编码 id='groq' 只对
-        # seed 行生效——按向导新建 groq 得到 uuid id 后引擎永远读空 key 的 seed 行；
-        # 库非空时 seed 被跳过 id='groq' 永不出现。名称可配（seed 或用户 add 都叫 Groq）。
-        provider = ProviderService.get_provider_by_name('groq')
-        if not provider:
-            # 兜底：用户可能改过名称，尝试历史 seed 的固定 id
-            provider = ProviderService.get_provider_by_id('groq')
-
-        if not provider:
-            raise Exception("Groq 供应商未配置,请配置以后使用。")
-        # build_openai_client 会校验 api_key 非空（空 key 会抛天书般的
-        # `Illegal header value b'Bearer '`），并自动注入全局代理
-        client = build_openai_client(
-            api_key=provider.get('api_key'),
-            base_url=provider.get('base_url'),
-            key_label="Groq 转写引擎的 API Key",
-        )
+        # NEUTRALIZED/CUT：上游在此经 ProviderService（SQLite）按名称/id 查
+        # groq 供应商取 api_key/base_url。站点改为构造参数显式传入（见 __init__）。
+        client = self._client
         filename = file_path
-        model = os.getenv("GROQ_TRANSCRIBER_MODEL") or "whisper-large-v3"
+        model = self._model
         try:
             with open(filename, "rb") as file:
                 transcription = client.audio.transcriptions.create(

@@ -82,16 +82,14 @@ class WhisperModelRegistry:
     """内置 + 用户自定义的 whisper 模型映射，自定义部分持久化到 JSON。"""
 
     def __init__(self, filepath: Optional[str] = None):
-        # 默认落在 VIDEONOTE_CONFIG_DIR（setup_environment 设置），避免 CWD 相对路径
-        # 在任意 CWD 里冒出空的 config/ 文件夹
-        if filepath is None:
-            filepath = str(Path(os.environ.get("VIDEONOTE_CONFIG_DIR", "config")) / "whisper_models.json")
-        self.path = Path(filepath)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # NEUTRALIZED：上游默认读 VIDEONOTE_CONFIG_DIR 并 mkdir（import 期即在
+        # CWD 落下 config/ 目录，违反引擎纯净契约）。站点没有自定义模型登记
+        # 入口：filepath=None → 不读自定义文件，只用内置映射 + 直通解析。
+        self.path = Path(filepath) if filepath else None
 
     # ---- 持久化（只读；写入 = 手工编辑 JSON，产品侧已无登记入口，#134） ----
     def _read_custom(self) -> Dict[str, str]:
-        if not self.path.exists():
+        if self.path is None or not self.path.exists():
             return {}
         try:
             with self.path.open("r", encoding="utf-8") as f:

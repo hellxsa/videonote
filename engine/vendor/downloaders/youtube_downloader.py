@@ -13,18 +13,15 @@ from engine.vendor.downloaders.youtube_subtitle import YouTubeSubtitleFetcher
 from engine.vendor.exceptions.task import check_cancel
 from engine.vendor.models.notes_model import AudioDownloadResult
 from engine.vendor.models.transcriber_model import TranscriptResult
-from engine.vendor.services.cookie_manager import CookieConfigManager
-from engine.vendor.services.proxy_config_manager import ProxyConfigManager
-from engine.vendor.utils.path_helper import get_data_dir
 from engine.vendor.utils.url_parser import extract_video_id
 from engine.vendor.utils.url_safety import assert_public_http_url, sanitize_url
 
 logger = logging.getLogger(__name__)
 
 
-def _apply_proxy(ydl_opts: dict) -> dict:
-    """YouTube 在国内需要代理。配置了全局代理就塞进 yt-dlp opts。"""
-    proxy = ProxyConfigManager().get_proxy_url()
+def _apply_proxy(ydl_opts: dict, proxy: Optional[str] = None) -> dict:
+    """YouTube 在国内需要代理。NEUTRALIZED：上游读全局代理配置
+    （ProxyConfigManager + HTTP_PROXY 等环境变量），站点显式传 proxy。"""
     if proxy:
         ydl_opts['proxy'] = proxy
         # 代理 URL 可能含 user:pass@（docs/05 第 16 轮 A4）：日志只留 host，不落凭据
@@ -34,7 +31,7 @@ def _apply_proxy(ydl_opts: dict) -> dict:
 
 # 浏览器样请求头（2026-08-19）：YouTube 对非浏览器 UA 的请求更容易触发人机验证/反爬，
 # 显式用 Chrome UA + 常规 Accept/Accept-Language 降低触发概率。UA 可用
-# VIDEONOTE_YTDLP_UA 环境变量覆盖（如换 Firefox 或其他版本 Chrome）。
+# 构造参数 user_agent 覆盖（NEUTRALIZED：上游读 VIDEONOTE_YTDLP_UA 环境变量）。
 _DEFAULT_HTTP_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -45,9 +42,9 @@ _DEFAULT_HTTP_HEADERS = {
 }
 
 
-def _apply_browser_headers(ydl_opts: dict) -> dict:
+def _apply_browser_headers(ydl_opts: dict, user_agent: Optional[str] = None) -> dict:
     """给 yt-dlp 请求套浏览器样 headers，降低 YouTube 人机验证/反爬触发概率。"""
-    ua = os.environ.get("VIDEONOTE_YTDLP_UA") or _DEFAULT_HTTP_HEADERS["User-Agent"]
+    ua = user_agent or _DEFAULT_HTTP_HEADERS["User-Agent"]
     headers = dict(_DEFAULT_HTTP_HEADERS)
     headers["User-Agent"] = ua
     # yt-dlp 已有 http_headers 时（如 extractor 注入）合并而不是覆盖
@@ -55,27 +52,21 @@ def _apply_browser_headers(ydl_opts: dict) -> dict:
     return ydl_opts
 
 
-def _ejs_enabled() -> bool:
-    """EJS 远程组件开关（VIDEONOTE_YTDLP_EJS，默认开，#142 A4）。
+def _ejs_enabled_default() -> bool:
+    """EJS 远程组件默认开（#142 A4）。
 
     yt-dlp 从 GitHub（yt-dlp/yt-dlp-ejs 发布资产）按需拉取 YouTube challenge solver
     脚本并交本地 node 执行——运行时外部代码拉取面：yt-dlp 对组件做 hash 白名单校验，
     风险已大幅缓解，但与「零外部代码」仍有差距（上游发布被攻破/供应链替换的残余面）。
     默认开启：2026+ 的 YouTube JS challenge 是硬性要求，关闭则此类视频直接失败
     （无 challenge 的视频不受影响）。网络侧建议只放行 github.com 等明确域名，
-    或固定 Node/脚本版本后显式关闭本开关。
+    或固定 Node/脚本版本后显式关闭本开关。NEUTRALIZED：上游读
+    VIDEONOTE_YTDLP_EJS 环境变量，站点改为构造参数 ejs。
     """
-    v = os.environ.get("VIDEONOTE_YTDLP_EJS")
-    if v is None or not v.strip():
-        return True
-    # 本地解析（不 import videonote_mcp：vendored 层单向依赖纪律）；垃圾值回退默认（开）
-    v = v.strip().lower()
-    if v in ("0", "false", "no", "off"):
-        return False
     return True
 
 
-def _apply_js_challenge(ydl_opts: dict) -> dict:
+def _apply_js_challenge(ydl_opts: dict, enabled: bool = True) -> dict:
     """YouTube 2026+ 的 JS challenge（签名/n 求解）硬性要求（2026-08-19 实测）：
 
     - EJS 远程组件：yt-dlp 默认**不下载** challenge solver 脚本，须显式允许
@@ -83,15 +74,15 @@ def _apply_js_challenge(ydl_opts: dict) -> dict:
     - node runtime：自动检测在 uvx 隔离环境下不可靠（node 在 PATH 也找不到），
       显式指定 `{'node': {}}` 才生效。
     缺任一条件，即使有登录 cookie + 代理也会失败。
-    VIDEONOTE_YTDLP_EJS=0 关闭远程组件拉取（见 _ejs_enabled，#142 A4）。
+    enabled=False 关闭远程组件拉取（#142 A4）。
     """
-    if _ejs_enabled():
+    if enabled:
         # 只允许 yt-dlp 内置的白名单组件名（远端来源与 hash 校验由 yt-dlp 负责）；
         # 不接受 env 拼进任意组件名——否则环境变量会成为注入外部代码的入口
         ydl_opts['remote_components'] = ['ejs:github']
         ydl_opts['js_runtimes'] = {'node': {}}
     else:
-        logger.info("VIDEONOTE_YTDLP_EJS=0：不启用 EJS 远程组件（带 JS challenge 的 YouTube 视频将失败）")
+        logger.info("EJS 已关闭：不启用远程组件（带 JS challenge 的 YouTube 视频将失败）")
     return ydl_opts
 
 
@@ -118,14 +109,23 @@ def cookie_string_to_netscape(cookie: str) -> Optional[str]:
 
 
 class YoutubeDownloader(Downloader, ABC):
-    def __init__(self):
+    def __init__(
+        self,
+        cookie: Optional[str] = None,
+        proxy: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        ejs: bool = True,
+    ):
+        # NEUTRALIZED：上游 __init__ 实例化 CookieConfigManager（读
+        # VIDEONOTE_CONFIG_DIR/downloader.json）与 ProxyConfigManager，并支持
+        # cookiesfrombrowser 读本机浏览器登录态（服务端多用户场景不成立）。
+        # 站点：cookie/proxy 显式传入（JobConfig），浏览器登录态路径裁剪。
         super().__init__()
-        # YouTube Cookie（docs/05 #34）：经 setup ③「平台 Cookie」填 youtube，
-        # 或 `videonote login youtube --browser safari` 直接读浏览器登录态；
-        # 高清/年龄限制/地区限制视频需要登录态，匿名时照常降级
-        self._cookie_mgr = CookieConfigManager()
-        self._cookie = self._cookie_mgr.get('youtube')
-        self._browser = self._cookie_mgr.get_browser('youtube')
+        self._cookie = cookie
+        self._browser = None  # 浏览器登录态已裁剪（服务端无本机浏览器会话）
+        self._proxy = proxy
+        self._user_agent = user_agent
+        self._ejs = ejs
         self._cookiefile = cookie_string_to_netscape(self._cookie)
 
     def _cleanup_cookie_file(self) -> None:
@@ -151,10 +151,9 @@ class YoutubeDownloader(Downloader, ABC):
     ) -> AudioDownloadResult:
         # SSRF 防护（docs/05 第 16 轮 A1）：YouTube URL 也经 yt-dlp 抓取
         assert_public_http_url(video_url)
-        if output_dir is None:
-            output_dir = get_data_dir()
+        # NEUTRALIZED：上游缺省落 get_data_dir()（全局数据目录）。站点必须显式传。
         if not output_dir:
-            output_dir = self.cache_data
+            raise ValueError("YoutubeDownloader.download 需要显式 output_dir（JobConfig.raw_dir）")
         os.makedirs(output_dir, exist_ok=True)
 
         output_path = os.path.join(output_dir, "%(id)s.%(ext)s")
@@ -176,9 +175,9 @@ class YoutubeDownloader(Downloader, ABC):
         if skip_download:
             ydl_opts['skip_download'] = True
 
-        _apply_proxy(ydl_opts)
-        _apply_browser_headers(ydl_opts)
-        _apply_js_challenge(ydl_opts)
+        _apply_proxy(ydl_opts, self._proxy)
+        _apply_browser_headers(ydl_opts, self._user_agent)
+        _apply_js_challenge(ydl_opts, self._ejs)
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ytdlp_retry(
                 ydl.extract_info,
@@ -216,8 +215,8 @@ class YoutubeDownloader(Downloader, ABC):
         """
         # SSRF 防护（docs/05 第 16 轮 A1）
         assert_public_http_url(video_url)
-        if output_dir is None:
-            output_dir = get_data_dir()
+        if not output_dir:
+            raise ValueError("YoutubeDownloader.download_video 需要显式 output_dir（JobConfig.raw_dir）")
         video_id = extract_video_id(video_url, "youtube")
         if not video_id:
             raise ValueError(f"无法从链接提取 YouTube 视频 ID: {sanitize_url(video_url)}")
@@ -249,9 +248,9 @@ class YoutubeDownloader(Downloader, ABC):
         elif self._cookiefile:
             ydl_opts['cookiefile'] = self._cookiefile
 
-        _apply_proxy(ydl_opts)
-        _apply_browser_headers(ydl_opts)
-        _apply_js_challenge(ydl_opts)
+        _apply_proxy(ydl_opts, self._proxy)
+        _apply_browser_headers(ydl_opts, self._user_agent)
+        _apply_js_challenge(ydl_opts, self._ejs)
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ytdlp_retry(
                 ydl.extract_info,
@@ -285,7 +284,7 @@ class YoutubeDownloader(Downloader, ABC):
         check_cancel(cancel_event)
 
         video_id = extract_video_id(video_url, "youtube")
-        fetcher = YouTubeSubtitleFetcher()
+        fetcher = YouTubeSubtitleFetcher(proxy=self._proxy)
         logger.info("尝试获取字幕，video_id=%s, langs=%s", video_id, langs)
         try:
             if cancel_event is None:

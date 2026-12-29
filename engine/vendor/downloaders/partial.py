@@ -103,74 +103,14 @@ def _urls(values):
     )
 
 
-def _short_media(platform, url, downloader, cancel_event, proxy):
-    if platform == "xiaohongshu":
-        from engine.vendor.downloaders.xiaohongshu_downloader import _PAGE_HEADERS
-
-        note = downloader._fetch(url)
-        track = Track(note.video_url, _PAGE_HEADERS)
-        # Only use backup URLs belonging to the selected rendition.
-        video = note.raw.get("video") or {}
-        streams = (video.get("media") or {}).get("stream") or {}
-        for items in streams.values():
-            if not isinstance(items, list):
-                continue
-            for item in items:
-                if isinstance(item, dict) and item.get("masterUrl") == note.video_url:
-                    track.alternates = _urls(item.get("backupUrls"))[:2]
-                    track.size = _file_size(item.get("size"))
-        duration, text = _seconds(note.duration), note.desc
-    elif platform == "douyin":
-        info = downloader.fetch_video_info(url, cancel_event=cancel_event)
-        detail = info.get("aweme_detail") or {}
-        video = detail.get("video") or {}
-        urls = _urls((video.get("play_addr") or {}).get("url_list"))
-        urls += _urls((video.get("download_addr") or {}).get("url_list"))
-        if not urls:
-            raise ValueError("抖音没有返回视频地址，请检查分享链接和平台登录状态")
-        urls = tuple(dict.fromkeys(urls))
-        track = Track(
-            urls[0],
-            {
-                k: v
-                for k, v in downloader.headers_config.items()
-                if k.lower() in ("user-agent", "referer")
-            },
-            alternates=urls[1:3],
-        )
-        duration, text = _seconds(video.get("duration"), 1000), detail.get("desc")
-    else:
-        from engine.vendor.downloaders.kuaishou_downloader import KuaiShou, duration_seconds
-
-        photo = downloader._extract_photo(KuaiShou().run(url))
-        if not photo.get("photoUrl"):
-            raise ValueError("快手没有返回视频地址，请检查分享链接和平台登录状态")
-        track = Track(photo["photoUrl"], {"Referer": "https://www.kuaishou.com/"})
-        duration = duration_seconds(photo)
-        text = photo.get("caption")
-    check_cancel(cancel_event)
-    return Media(
-        track,
-        duration=duration,
-        proxy=proxy,
-        chapters=description_chapters(text, duration),
-    )
-
-
-def resolve_media(url, platform, downloader, cancel_event):
+def resolve_media(url, platform, downloader, cancel_event, proxy=None):
     """Extract metadata only, preferring indexed HTTPS MP4 over playlists."""
     check_cancel(cancel_event)
     assert_public_http_url(url)
-    from engine.vendor.services.proxy_config_manager import ProxyConfigManager
-
-    proxy = ProxyConfigManager().get_proxy_url()
     if platform == "generic" and urlsplit(url).path.lower().endswith(
         (".mp4", ".mov", ".m4v")
     ):
         return Media(Track(url), proxy=proxy)
-    if platform in ("xiaohongshu", "douyin", "kuaishou"):
-        # Login walls and deleted posts are not a reason to ask for a full download.
-        return _short_media(platform, url, downloader, cancel_event, proxy)
     try:
         import yt_dlp
 

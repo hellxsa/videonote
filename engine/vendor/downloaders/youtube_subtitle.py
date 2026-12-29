@@ -10,7 +10,6 @@ from youtube_transcript_api import YouTubeTranscriptApi
 
 from engine.vendor.exceptions.task import TaskCancelledError, check_cancel
 from engine.vendor.models.transcriber_model import TranscriptResult, TranscriptSegment
-from engine.vendor.services.proxy_config_manager import ProxyConfigManager
 from engine.vendor.utils.logger import get_logger
 from engine.vendor.utils.url_safety import PublicOnlySession, sanitize_error_text, sanitize_url
 
@@ -28,11 +27,12 @@ class _SubtitleSession(PublicOnlySession):
 class YouTubeSubtitleFetcher:
     """通过 youtube-transcript-api 获取 YouTube 字幕。"""
 
-    def __init__(self):
-        # 配了全局代理就给 youtube-transcript-api 套带 proxies 的 Session，
-        # 否则国内拉字幕同样会超时。无论是否有代理都自建 Session：库内部
-        # get/post 无 timeout，默认 timeout=None 会占死 worker 槽。
-        proxy = ProxyConfigManager().get_proxy_url()
+    def __init__(self, proxy: Optional[str] = None):
+        # 配了代理就给 youtube-transcript-api 套带 proxies 的 Session，
+        # 否则国内拉字幕同样会超时。NEUTRALIZED：上游读全局代理配置
+        # （ProxyConfigManager），站点显式传 proxy（JobConfig.proxy_url）。
+        # 无论是否有代理都自建 Session：库内部 get/post 无 timeout，
+        # 默认 timeout=None 会占死 worker 槽。
         session = _SubtitleSession()
         if proxy:
             session.proxies = {"http": proxy, "https": proxy}

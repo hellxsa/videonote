@@ -1,7 +1,6 @@
 import hashlib
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -16,22 +15,9 @@ from engine.vendor.gpt.prompt_builder import generate_base_prompt
 from engine.vendor.gpt.request_chunker import RequestChunker
 from engine.vendor.models.gpt_model import GPTSource
 from engine.vendor.models.transcriber_model import TranscriptSegment
-from engine.vendor.utils.env_checker import env_int
-from engine.vendor.utils.path_helper import get_data_dir
 
 logger = logging.getLogger(__name__)
 
-
-def _env_float(name: str, default: float) -> float:
-    """env 浮点防御式解析（#127 B7）：同 env_int 语义。"""
-    v = os.environ.get(name)
-    if v is None or not str(v).strip():
-        return default
-    try:
-        return float(str(v).strip())
-    except ValueError:
-        logger.warning("环境变量 %s 非法（%r），回退默认 %s", name, v, default)
-        return default
 
 # 大纲注入上限（docs/05 #39 标题漂移）：标题数量与单条长度都截断，
 # 控制注入体积（估算切块时预留 _OUTLINE_BUDGET 预算，见 summarize）
@@ -66,20 +52,34 @@ def extract_outline(partials: List[str], limit: int = _OUTLINE_MAX_ITEMS,
 
 
 class UniversalGPT(GPT):
-    def __init__(self, client, model: str, temperature: float = 0.7):
+    def __init__(
+        self,
+        client,
+        model: str,
+        temperature: float = 0.7,
+        *,
+        max_request_bytes: int = 45 * 1024 * 1024,
+        max_tokens_per_chunk: int = 12000,
+        checkpoint_dir: Optional[Path] = None,
+        max_retry_attempts: int = 3,
+        retry_base_backoff: float = 1.5,
+    ):
+        # NEUTRALIZED：上游在 __init__ 读 OPENAI_MAX_REQUEST_BYTES /
+        # OPENAI_MAX_TOKENS_PER_CHUNK / OPENAI_RETRY_ATTEMPTS /
+        # OPENAI_RETRY_BACKOFF_SECONDS 环境变量，checkpoint 目录读
+        # NOTE_OUTPUT_DIR（兜底 get_data_dir()）并立即 mkdir。站点全部改为
+        # 显式构造参数（默认值同上游），checkpoint_dir=None 表示禁用 checkpoint。
         self.client = client
         self.model = model
         self.temperature = temperature
-        self.max_request_bytes = env_int("OPENAI_MAX_REQUEST_BYTES", 45 * 1024 * 1024)
+        self.max_request_bytes = max_request_bytes
         # token 级切块上限（docs/05 #32）：按窗口切，而不是 45MB 字节一整块。
         # 汉字≈1 token 的保守估计，默认 12000 留足输出余量（8-16k 窗口兼容）。
-        self.max_tokens_per_chunk = env_int("OPENAI_MAX_TOKENS_PER_CHUNK", 12000)
-        # 缺省落数据目录（#127 B2）：与 task_manifest 同源，裸脚本产物不再 CWD 分裂
-        self.checkpoint_dir = Path(os.getenv("NOTE_OUTPUT_DIR", str(Path(get_data_dir()) / "note_results")))
-        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        # 初始化时缓存重试配置，避免每次请求重复读取环境变量
-        self._max_retry_attempts = max(1, env_int("OPENAI_RETRY_ATTEMPTS", 3))
-        self._retry_base_backoff = _env_float("OPENAI_RETRY_BACKOFF_SECONDS", 1.5)
+        self.max_tokens_per_chunk = max_tokens_per_chunk
+        self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
+        # 初始化时缓存重试配置（上游读环境变量，站点为显式参数）
+        self._max_retry_attempts = max(1, max_retry_attempts)
+        self._retry_base_backoff = retry_base_backoff
 
     def _format_time(self, seconds: float) -> str:
         # ≥1h 保留小时位（00:00 的旧实现会截断），<1h 输出 MM:SS
@@ -158,6 +158,8 @@ class UniversalGPT(GPT):
         }]
 
     def _checkpoint_path(self, checkpoint_key: str) -> Path:
+        if self.checkpoint_dir is None:
+            raise ValueError("checkpoint 已禁用（checkpoint_dir 未配置）")
         safe_key = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in checkpoint_key)
         # 落盘到任务夹 gen/ 下（而非 note_results 根目录扁平 {task_id}.gpt.checkpoint.json）：
         # 与 note.py:203 的 manifest 记录 gen/checkpoint.json 一致，
@@ -192,6 +194,8 @@ class UniversalGPT(GPT):
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _load_checkpoint(self, checkpoint_key: str, source_signature: str) -> dict | None:
+        if self.checkpoint_dir is None:
+            return None
         path = self._checkpoint_path(checkpoint_key)
         if not path.exists():
             return None
@@ -215,6 +219,8 @@ class UniversalGPT(GPT):
         #140 A5（#133 A2 登记项收尾）：固定 `.tmp` + write_text(0644) 改为
         json_store 的 _unique_tmp + 创建即 0600——避免并发截断、权限窗口。
         """
+        if self.checkpoint_dir is None:
+            return
         try:
             path = self._checkpoint_path(checkpoint_key)
             data = {
@@ -235,6 +241,8 @@ class UniversalGPT(GPT):
             logger.warning(f"保存 checkpoint 失败（忽略，不影响总结主流程）: {exc}")
 
     def _clear_checkpoint(self, checkpoint_key: str) -> None:
+        if self.checkpoint_dir is None:
+            return
         self._checkpoint_path(checkpoint_key).unlink(missing_ok=True)
 
     @staticmethod

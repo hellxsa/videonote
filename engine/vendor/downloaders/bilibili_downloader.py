@@ -17,8 +17,6 @@ from engine.vendor.downloaders.common import ytdlp_cancel_hook, ytdlp_retry
 from engine.vendor.exceptions.task import TaskCancelledError, check_cancel
 from engine.vendor.models.notes_model import AudioDownloadResult
 from engine.vendor.models.transcriber_model import TranscriptResult, TranscriptSegment
-from engine.vendor.services.cookie_manager import CookieConfigManager
-from engine.vendor.utils.path_helper import get_data_dir
 from engine.vendor.utils.url_parser import extract_bilibili_p_number, extract_video_id
 from engine.vendor.utils.url_safety import (
     assert_public_http_url,
@@ -35,10 +33,12 @@ apply_bilibili_dm_img_patch()
 
 
 class BilibiliDownloader(Downloader, ABC):
-    def __init__(self):
+    def __init__(self, cookie: Optional[str] = None):
+        # NEUTRALIZED：上游 __init__ 读 CookieConfigManager（VIDEONOTE_CONFIG_DIR/
+        # downloader.json 的 bilibili SESSDATA）。站点显式传 cookie（MVP 公开
+        # 视频可为空；AI 字幕需登录态，无 cookie 时降级 ASR）。
         super().__init__()
-        self._cookie_mgr = CookieConfigManager()
-        self._cookie = self._cookie_mgr.get('bilibili')
+        self._cookie = cookie
         self._cookiefile = self._write_netscape_cookie_file()
 
     def _write_netscape_cookie_file(self) -> Optional[str]:
@@ -83,10 +83,9 @@ class BilibiliDownloader(Downloader, ABC):
         cancel_event: Optional[threading.Event] = None,
     ) -> AudioDownloadResult:
         check_cancel(cancel_event)
-        if output_dir is None:
-            output_dir = get_data_dir()
+        # NEUTRALIZED：上游缺省落 get_data_dir()/cache_data（全局数据目录）。
         if not output_dir:
-            output_dir=self.cache_data
+            raise ValueError("BilibiliDownloader.download 需要显式 output_dir（JobConfig.raw_dir）")
         os.makedirs(output_dir, exist_ok=True)
 
         # app 层自身的入口 SSRF 校验（#140 复扫 B1）：与 generic/youtube 下载器同款
@@ -155,8 +154,9 @@ class BilibiliDownloader(Downloader, ABC):
         """
         check_cancel(cancel_event)
 
-        if output_dir is None:
-            output_dir = get_data_dir()
+        # NEUTRALIZED：上游缺省落 get_data_dir()（全局数据目录）。
+        if not output_dir:
+            raise ValueError("BilibiliDownloader.download_video 需要显式 output_dir（JobConfig.raw_dir）")
         os.makedirs(output_dir, exist_ok=True)
         # 入口 SSRF 校验（#140 复扫 B1）：与 download() 同口径
         assert_public_http_url(video_url)
@@ -232,15 +232,14 @@ class BilibiliDownloader(Downloader, ABC):
         check_cancel(cancel_event)
         # B 站 AI 字幕需要登录态（SESSDATA cookie）：没配 cookie 时 API 返回空列表，
         # 只能走语音识别。提示用户配置后可跳过转写。
-        if not CookieConfigManager().get("bilibili"):
+        if not self._cookie:
             logger.info(
                 "未配置 B 站 SESSDATA cookie：AI 字幕拿不到，将走语音识别。"
-                "配置请走 CLI：`! videonote login bilibili`（扫码）或 `videonote setup` 向导；"
-                "MCP 工具不收 cookie（安全红线）"
+                "站点经 JobConfig 显式传入 cookie"
             )
         # 1) 优先走 B 站官方 player API（直拉，无需下视频；AI 字幕需 SESSDATA cookie）
         try:
-            result = BilibiliSubtitleFetcher().fetch_subtitles(
+            result = BilibiliSubtitleFetcher(cookie=self._cookie or "").fetch_subtitles(
                 video_url, cancel_event=cancel_event
             )
             check_cancel(cancel_event)
@@ -258,8 +257,6 @@ class BilibiliDownloader(Downloader, ABC):
         if output_dir is None:
             owned_tmpdir = tempfile.mkdtemp(prefix="videonote_subs_")
             output_dir = owned_tmpdir
-        if not output_dir:
-            output_dir = self.cache_data
         os.makedirs(output_dir, exist_ok=True)
 
         if langs is None:

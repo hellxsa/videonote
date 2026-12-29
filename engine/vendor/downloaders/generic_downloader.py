@@ -20,8 +20,6 @@ from engine.vendor.downloaders.common import ytdlp_cancel_hook, ytdlp_retry
 from engine.vendor.downloaders.youtube_downloader import _apply_browser_headers, _apply_proxy
 from engine.vendor.exceptions.task import TaskCancelledError, check_cancel
 from engine.vendor.models.notes_model import AudioDownloadResult
-from engine.vendor.services.cookie_manager import CookieConfigManager
-from engine.vendor.utils.path_helper import get_data_dir
 from engine.vendor.utils.url_safety import assert_public_http_url, sanitize_error_text
 
 logger = logging.getLogger(__name__)
@@ -30,21 +28,12 @@ logger = logging.getLogger(__name__)
 class GenericDownloader(Downloader, ABC):
     """yt-dlp 通用提取器下载器。"""
 
-    def __init__(self):
+    def __init__(self, cookie: Optional[str] = None, proxy: Optional[str] = None):
+        # NEUTRALIZED：上游 __init__ 读 CookieConfigManager（generic 槽位
+        # cookie）与全局代理配置。站点显式传 cookie/proxy（JobConfig）。
         super().__init__()
-        self._cookie_mgr = CookieConfigManager()
-        self._cookie = None  # None=未取，""=已取但无配置
-
-    def _get_cookie(self) -> str:
-        """取 setup ③ 填的 generic 槽位 cookie。
-
-        generic 站点无统一域名可预知，Netscape 文件会把 cookie 绑死在
-        example.com 使 yt-dlp 永远不带 —— 改用 http_headers 的 Cookie 头
-        直接注入，对目标站点及其 CDN 分片请求统一生效。
-        """
-        if self._cookie is None:
-            self._cookie = self._cookie_mgr.get("generic") or ""
-        return self._cookie
+        self._cookie = cookie or ""
+        self._proxy = proxy
 
     def download(
         self,
@@ -58,10 +47,9 @@ class GenericDownloader(Downloader, ABC):
         check_cancel(cancel_event)
         # SSRF 防护（docs/05 第 16 轮 A1）：generic 是任意 URL 进入 yt-dlp 的入口
         assert_public_http_url(video_url)
-        if output_dir is None:
-            output_dir = get_data_dir()
+        # NEUTRALIZED：上游缺省落 get_data_dir()/cache_data（全局数据目录）。
         if not output_dir:
-            output_dir = self.cache_data
+            raise ValueError("GenericDownloader.download 需要显式 output_dir（JobConfig.raw_dir）")
         os.makedirs(output_dir, exist_ok=True)
 
         output_path = os.path.join(output_dir, "%(id)s.%(ext)s")
@@ -74,10 +62,12 @@ class GenericDownloader(Downloader, ABC):
         }
         if skip_download:
             ydl_opts["skip_download"] = True
-        cookie = self._get_cookie()
-        if cookie:
-            ydl_opts["http_headers"] = {"Cookie": cookie}
-        _apply_proxy(ydl_opts)
+        # generic 站点无统一域名可预知，Netscape 文件会把 cookie 绑死在
+        # example.com 使 yt-dlp 永远不带 —— 用 http_headers 的 Cookie 头
+        # 直接注入，对目标站点及其 CDN 分片请求统一生效。
+        if self._cookie:
+            ydl_opts["http_headers"] = {"Cookie": self._cookie}
+        _apply_proxy(ydl_opts, self._proxy)
         _apply_browser_headers(ydl_opts)
 
         try:
@@ -122,8 +112,8 @@ class GenericDownloader(Downloader, ABC):
         """通用视频下载：尽量合并 mp4。generic 场景主要用于音频，视频下载尽力而为。"""
         check_cancel(cancel_event)
         assert_public_http_url(video_url)
-        if output_dir is None:
-            output_dir = get_data_dir()
+        if not output_dir:
+            raise ValueError("GenericDownloader.download_video 需要显式 output_dir（JobConfig.raw_dir）")
         os.makedirs(output_dir, exist_ok=True)
         output_path = os.path.join(output_dir, "%(id)s.%(ext)s")
         ydl_opts = {
@@ -134,10 +124,9 @@ class GenericDownloader(Downloader, ABC):
             "merge_output_format": "mp4",
             "progress_hooks": [ytdlp_cancel_hook(cancel_event)],
         }
-        cookie = self._get_cookie()
-        if cookie:
-            ydl_opts["http_headers"] = {"Cookie": cookie}
-        _apply_proxy(ydl_opts)
+        if self._cookie:
+            ydl_opts["http_headers"] = {"Cookie": self._cookie}
+        _apply_proxy(ydl_opts, self._proxy)
         _apply_browser_headers(ydl_opts)
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ytdlp_retry(

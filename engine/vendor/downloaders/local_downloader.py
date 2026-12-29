@@ -10,7 +10,6 @@ from engine.vendor.enmus.note_enums import DownloadQuality
 from engine.vendor.exceptions.task import TaskCancelledError, check_cancel
 from engine.vendor.models.audio_model import AudioDownloadResult
 from engine.vendor.utils.logger import get_logger
-from engine.vendor.utils.video_helper import save_cover_to_static
 
 logger = get_logger(__name__)
 
@@ -30,18 +29,16 @@ class LocalDownloader(Downloader, ABC):
         """
         从本地视频文件中提取一张封面图（默认取第一帧）
         :param input_path: 输入视频路径
-        :param output_dir: 输出目录，默认和视频同目录
+        :param output_dir: 输出目录（NEUTRALIZED：上游缺省落 get_data_dir()/covers，
+                           站点必须显式传）
         :return: 提取出的封面图片路径
         """
         if not os.path.exists(input_path):
             raise FileNotFoundError(f"输入文件不存在: {input_path}")
         check_cancel(cancel_event)
 
-        if output_dir is None:
-            # 封面是中间产物，写数据目录而非用户媒体目录（避免源目录污染）
-            from engine.vendor.utils.path_helper import get_data_dir
-
-            output_dir = os.path.join(get_data_dir(), "covers")
+        if not output_dir:
+            raise ValueError("extract_cover 需要显式 output_dir（站点经 JobConfig 派生）")
 
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         # 文件名带输入路径短 hash：两个不同目录同名视频（/a/clip.mp4 与 /b/clip.mp4）
@@ -82,7 +79,8 @@ class LocalDownloader(Downloader, ABC):
         """
         将本地视频文件转为 MP3 音频文件
         :param input_path: 输入文件路径（如 .mp4）
-        :param output_path: 输出文件路径（可选，默认同目录同名 .mp3）
+        :param output_path: 输出文件路径（NEUTRALIZED：上游缺省落 get_data_dir()，
+                            站点必须显式传）
         :param cancel_event: 任务取消事件（#133 B5：转码响应取消，不等 600s）
         :return: 生成的 mp3 文件路径
         """
@@ -90,13 +88,8 @@ class LocalDownloader(Downloader, ABC):
             raise FileNotFoundError(f"输入文件不存在: {input_path}")
 
         check_cancel(cancel_event)
-        if output_path is None:
-            # 缺省落数据目录而非源文件同目录（#127 B9）：源目录不污染、归 cleanup 管；
-            # note.py 主路径总传 output_dir，此分支仅外部直接调用时生效
-            from engine.vendor.utils.path_helper import get_data_dir
-
-            base_name = os.path.splitext(os.path.basename(input_path))[0]
-            output_path = os.path.join(get_data_dir(), f"{base_name}.mp3")
+        if not output_path:
+            raise ValueError("convert_to_mp3 需要显式 output_path（站点经 JobConfig 派生）")
         try:
             command = [
                 'ffmpeg',
@@ -173,11 +166,19 @@ class LocalDownloader(Downloader, ABC):
             )
         file_path = self.convert_to_mp3(video_url, mp3_out, cancel_event=cancel_event)
         check_cancel(cancel_event)
-        # 封面提取对纯音频文件（mp3/wav 等）不适用；失败不阻断笔记生成
+        # 封面提取对纯音频文件（mp3/wav 等）不适用；失败不阻断笔记生成。
+        # NEUTRALIZED/CUT：上游经 video_helper.save_cover_to_static 把封面拷到
+        # 全局 static 目录（读 VIDEONOTE_DATA_DIR / 兜底 CWD）并返回 file:// URI
+        # 供 Web 前端访问。站点无该 static 约定：封面落 output_dir/covers/，
+        # cover_url 直接给本地路径。
         cover_url = ""
         try:
-            cover_path = self.extract_cover(video_url, cancel_event=cancel_event)
-            cover_url = save_cover_to_static(cover_path)
+            cover_dir = os.path.join(output_dir, "covers") if output_dir else None
+            if cover_dir:
+                cover_path = self.extract_cover(
+                    video_url, output_dir=cover_dir, cancel_event=cancel_event
+                )
+                cover_url = cover_path
         except TaskCancelledError:
             raise
         except Exception as e:
