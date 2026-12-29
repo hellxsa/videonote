@@ -52,7 +52,8 @@ services:
   worker:
     build: .
     # Queue name contract: backend/app/queue.py QUEUE_NAME = "videonote".
-    command: rq worker videonote
+    # rq does not read VNS_* env vars, so the redis URL is passed explicitly.
+    command: rq worker videonote --url redis://redis:6379/0
     environment:
       VNS_DATABASE_URL: postgresql+psycopg://videonote:videonote@postgres:5432/videonote
       VNS_REDIS_URL: redis://redis:6379/0
