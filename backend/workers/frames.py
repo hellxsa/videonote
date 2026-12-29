@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from backend.app import db as db_mod
 from backend.app.models import ArtifactKind, Job
 from backend.workers.common import (
+    TERMINAL_STATUSES,
     is_audio_only,
     resolve_source_media,
     upsert_artifact,
@@ -50,6 +51,13 @@ def stage_frames(job_id: str, cfg: JobConfig, cancel_event: threading.Event) -> 
             logger.warning("frames stage: job %s not found; nothing to do", job_id)
             return
         if done_marker.exists():
+            if job.status in TERMINAL_STATUSES:
+                logger.info(
+                    "frames stage: job %s is %s; nothing to do",
+                    job_id,
+                    job.status.value,
+                )
+                return
             logger.info("frames stage: job %s already done; skipping", job_id)
             _finish_from_disk(session, job, cfg, frames_dir)
             session.commit()
@@ -67,7 +75,7 @@ def stage_frames(job_id: str, cfg: JobConfig, cancel_event: threading.Event) -> 
         )
         with db_mod.SessionLocal() as session:
             job = session.get(Job, job_id)
-            if job is not None:
+            if job is not None and job.status not in TERMINAL_STATUSES:
                 job.status_message = ZERO_FRAMES_MESSAGE
                 session.commit()
         _write_done_marker(frames_dir)
@@ -84,6 +92,15 @@ def stage_frames(job_id: str, cfg: JobConfig, cancel_event: threading.Event) -> 
     with db_mod.SessionLocal() as session:
         job = session.get(Job, job_id)
         if job is None:
+            return
+        if job.status in TERMINAL_STATUSES:
+            # The API cancelled (or a concurrent runner failed) the job while
+            # extraction ran: the terminal row wins, no artifacts, no marker.
+            logger.info(
+                "frames stage: job %s reached %s during extraction; stopping",
+                job_id,
+                job.status.value,
+            )
             return
         if frames:
             _register_frames_artifact(session, job, cfg, frames_dir, frames)

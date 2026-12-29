@@ -307,3 +307,32 @@ def test_url_job_without_media_fails_with_media_missing(
     with pytest.raises(EngineError) as excinfo:
         stage_transcribe(job_id, _cfg(job_id, data_dir), threading.Event())
     assert excinfo.value.code == "media_missing"
+
+
+def test_cancelled_during_engine_run_registers_no_artifacts(
+    make_job, monkeypatch, data_dir
+):
+    # Race: the API cancels while the engine is finishing. The terminal row
+    # wins — no artifact registration, no status_message overwrite.
+    job_id = make_job(status=JobStatus.DOWNLOADING)
+    _write_raw(job_id, data_dir)
+
+    def cancel_mid_engine(cfg, source, cancel_event=None):
+        with db_mod.SessionLocal() as s:
+            job = s.get(Job, job_id)
+            job.set_status(JobStatus.CANCELLED, "Cancelled by user")
+            s.commit()
+        cfg.gen_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.gen_dir / "transcript.json").write_text(
+            json.dumps({"language": "en", "full_text": "x", "segments": []}),
+            encoding="utf-8",
+        )
+        return TranscriptResult(language="en", full_text="x", segments=[])
+
+    monkeypatch.setattr(transcribe_mod, "transcribe", cancel_mid_engine)
+    stage_transcribe(job_id, _cfg(job_id, data_dir), threading.Event())
+
+    job = _row(job_id)
+    assert job.status is JobStatus.CANCELLED
+    assert job.status_message == "Cancelled by user"  # not overwritten
+    assert _artifacts(job_id) == {}

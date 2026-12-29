@@ -274,3 +274,30 @@ def test_resume_at_analyzing_frames_reruns_frames_without_flip(
 
     assert seen == [job_id]
     assert _row(job_id).status is JobStatus.ANALYZING_FRAMES  # no flip
+
+
+def test_cancelled_during_extraction_registers_no_artifact(
+    make_job, monkeypatch, data_dir
+):
+    # Race: the API cancels while extraction is finishing. Terminal row wins.
+    job_id = make_job()
+    _write_raw(job_id, data_dir)
+
+    def cancel_mid_extract(cfg, media_path, cancel_event=None):
+        with db_mod.SessionLocal() as s:
+            job = s.get(Job, job_id)
+            job.set_status(JobStatus.CANCELLED, "Cancelled by user")
+            s.commit()
+        frames_dir = cfg.gen_dir / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        frame = frames_dir / "frame_00_00.jpg"
+        frame.write_bytes(b"jpg-bytes")
+        return [frame]
+
+    monkeypatch.setattr(frames_mod, "extract", cancel_mid_extract)
+    stage_frames(job_id, _cfg(job_id, data_dir), threading.Event())
+
+    job = _row(job_id)
+    assert job.status is JobStatus.CANCELLED
+    assert job.status_message == "Cancelled by user"  # not overwritten
+    assert _frames_artifact(job_id) is None

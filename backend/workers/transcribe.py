@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 from backend.app import db as db_mod
 from backend.app.models import ArtifactKind, Job, SourceType
 from backend.workers.common import (
+    TERMINAL_STATUSES,
     find_subtitles_sidecar,
     resolve_source_media,
     upsert_artifact,
@@ -73,6 +74,13 @@ def stage_transcribe(
             return
         transcript_path = cfg.gen_dir / "transcript.json"
         if _transcript_done(transcript_path):
+            if job.status in TERMINAL_STATUSES:
+                logger.info(
+                    "transcribe stage: job %s is %s; nothing to do",
+                    job_id,
+                    job.status.value,
+                )
+                return
             logger.info(
                 "transcribe stage: job %s transcript already on disk; skipping",
                 job_id,
@@ -97,6 +105,16 @@ def stage_transcribe(
     with db_mod.SessionLocal() as session:
         job = session.get(Job, job_id)
         if job is None:
+            return
+        if job.status in TERMINAL_STATUSES:
+            # The API cancelled (or failed) the job while the engine ran:
+            # the terminal row wins; never register artifacts for it.
+            logger.info(
+                "transcribe stage: job %s reached %s during the engine run; "
+                "artifacts not registered",
+                job_id,
+                job.status.value,
+            )
             return
         _register_transcript_artifacts(
             session,

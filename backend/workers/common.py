@@ -14,12 +14,19 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.models import Artifact, ArtifactKind, Job, SourceType
+from backend.app.models import Artifact, ArtifactKind, Job, JobStatus, SourceType
 from backend.workers.download import UploadFileMissingError
 from engine.config import JobConfig
 from engine.errors import EngineError
 
 logger = logging.getLogger(__name__)
+
+# Terminal statuses: a stage that finds the job here (the API cancelled or a
+# concurrent runner failed it mid-stage) must not register artifacts or
+# overwrite the terminal row's message.
+TERMINAL_STATUSES = frozenset(
+    {JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED}
+)
 
 # Suffixes that never count as finished source media (same exclusions as the
 # download stage's _usable_media_file: in-progress markers, the engine
