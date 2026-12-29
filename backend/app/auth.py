@@ -48,6 +48,30 @@ def _unauthorized(code: str, message: str) -> HTTPException:
     return HTTPException(status_code=401, detail={"code": code, "message": message})
 
 
+def decode_bearer_user_id(request: Request) -> str:
+    """Decode ``Authorization: Bearer <jwt>`` to its user id. No DB access.
+
+    Raises 401 (with a distinguishing code) on missing, malformed, expired
+    or subject-less tokens. Callers that need the User row look it up in
+    their own session — long-lived responses (SSE) must not hold a DB
+    connection for their lifetime.
+    """
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        raise _unauthorized("not_authenticated", "Missing bearer token.")
+    token = header[len("Bearer ") :].strip()
+    try:
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+    except jwt.ExpiredSignatureError:
+        raise _unauthorized("token_expired", "Session expired, please log in again.") from None
+    except jwt.PyJWTError:
+        raise _unauthorized("invalid_token", "Token is not valid.") from None
+    user_id = payload.get("sub")
+    if not user_id:
+        raise _unauthorized("invalid_token", "Token carries no subject.")
+    return str(user_id)
+
+
 @router.post("/register", status_code=201)
 def register(body: RegisterRequest, session: DbSession) -> dict:
     email = body.email.strip().lower()
@@ -107,18 +131,8 @@ async def get_current_user(request: Request, session: DbSession) -> User:
     distinguishing ``code`` so the frontend can tell "log in again" from
     "your token is broken".
     """
-    header = request.headers.get("Authorization", "")
-    if not header.startswith("Bearer "):
-        raise _unauthorized("not_authenticated", "Missing bearer token.")
-    token = header[len("Bearer ") :].strip()
-    try:
-        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
-    except jwt.ExpiredSignatureError:
-        raise _unauthorized("token_expired", "Session expired, please log in again.") from None
-    except jwt.PyJWTError:
-        raise _unauthorized("invalid_token", "Token is not valid.") from None
-    user_id = payload.get("sub")
-    user = session.get(User, user_id) if user_id else None
+    user_id = decode_bearer_user_id(request)
+    user = session.get(User, user_id)
     if user is None:
         raise _unauthorized("invalid_token", "Token refers to an unknown user.")
     return user

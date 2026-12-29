@@ -11,14 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from backend.app import db as db_mod
-from backend.app.auth import get_current_user
-from backend.app.models import Job, JobStatus, User
+from backend.app.auth import decode_bearer_user_id
+from backend.app.models import Job, JobStatus
 
 router = APIRouter(tags=["sse"])
 
@@ -31,7 +30,12 @@ _TERMINAL_VALUES = frozenset(
 
 
 def _fetch_snapshot(job_id: str) -> dict | None:
-    """One polling read in a short-lived session. None if the job is gone."""
+    """One polling read in a short-lived session. None if the job is gone.
+
+    Sessions are opened and closed per poll on purpose: a stream can live
+    for a long time and must never hold a pool connection for its lifetime
+    (that starves the pool under many concurrent streams).
+    """
     with db_mod.SessionLocal() as session:
         job = session.get(Job, job_id)
         if job is None:
@@ -41,6 +45,13 @@ def _fetch_snapshot(job_id: str) -> dict | None:
             "status_message": job.status_message,
             "updated_at": job.updated_at.isoformat() if job.updated_at else None,
         }
+
+
+def _is_owner(job_id: str, user_id: str) -> bool:
+    """Ownership check in a short-lived session, run off the event loop."""
+    with db_mod.SessionLocal() as session:
+        job = session.get(Job, job_id)
+        return job is not None and job.user_id == user_id
 
 
 async def _status_stream(job_id: str):
@@ -66,17 +77,18 @@ async def _status_stream(job_id: str):
 
 
 @router.get("/api/jobs/{job_id}/events")
-async def job_events(job_id: str, user: Annotated[User, Depends(get_current_user)]):
-    # Ownership check in a short-lived session: the response stream below
-    # manages its own DB sessions and outlives this one.
-    with db_mod.SessionLocal() as session:
-        job = session.get(Job, job_id)
-        if job is None or job.user_id != user.id:
-            # Same rule as the rest of the API: no existence leaks (404).
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "job_not_found", "message": "Job not found."},
-            )
+async def job_events(job_id: str, request: Request):
+    # No DB-backed dependency here on purpose: a FastAPI dependency session
+    # would be held for the whole stream lifetime and exhaust the pool under
+    # many concurrent streams. JWT decode is pure CPU; the ownership check
+    # runs in a thread with a short-lived session.
+    user_id = decode_bearer_user_id(request)
+    if not await asyncio.to_thread(_is_owner, job_id, user_id):
+        # Same rule as the rest of the API: no existence leaks (404).
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "job_not_found", "message": "Job not found."},
+        )
     return StreamingResponse(
         _status_stream(job_id),
         media_type="text/event-stream",
