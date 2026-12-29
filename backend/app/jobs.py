@@ -11,6 +11,7 @@ from typing import Annotated
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -19,7 +20,15 @@ from backend.app import queue
 from backend.app.auth import get_current_user
 from backend.app.config import settings
 from backend.app.db import get_session
-from backend.app.models import Job, JobStatus, SourceType, TransitionError, User
+from backend.app.models import (
+    Artifact,
+    ArtifactKind,
+    Job,
+    JobStatus,
+    SourceType,
+    TransitionError,
+    User,
+)
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -290,6 +299,70 @@ def cancel_job(job_id: str, user: CurrentUser, session: DbSession) -> dict:
         ) from None
     session.commit()
     return _job_dict(job)
+
+
+@router.get("/{job_id}/artifacts")
+def list_artifacts(job_id: str, user: CurrentUser, session: DbSession) -> dict:
+    job = _get_owned_job(session, job_id, user)
+    rows = session.scalars(
+        select(Artifact).where(Artifact.job_id == job.id).order_by(Artifact.created_at)
+    ).all()
+    return {
+        "items": [
+            {
+                "id": artifact.id,
+                "kind": artifact.kind.value,
+                "mime": artifact.mime,
+                "size_bytes": artifact.size_bytes,
+                "created_at": (
+                    artifact.created_at.isoformat() if artifact.created_at else None
+                ),
+                "download_url": f"/api/jobs/{job.id}/artifacts/{artifact.kind.value}/content",
+            }
+            for artifact in rows
+        ]
+    }
+
+
+@router.get("/{job_id}/artifacts/{kind}/content")
+def artifact_content(job_id: str, kind: ArtifactKind, user: CurrentUser, session: DbSession):
+    job = _get_owned_job(session, job_id, user)
+    artifact = session.scalar(
+        select(Artifact).where(Artifact.job_id == job.id, Artifact.kind == kind)
+    )
+    if artifact is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "artifact_not_found", "message": "This artifact does not exist yet."},
+        )
+
+    base = job_dir(job.id).resolve()
+    stored = Path(artifact.path)
+    candidate = stored if stored.is_absolute() else base / stored
+    resolved = candidate.resolve()
+    # Path traversal guard: whatever is in the row, the bytes served must
+    # live inside this job's data dir. A swapped/absolute path gets 400.
+    if not resolved.is_relative_to(base):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "path_forbidden",
+                "message": "Artifact path points outside the job directory.",
+            },
+        )
+    if not resolved.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "artifact_missing",
+                "message": "Artifact file is not on disk yet.",
+            },
+        )
+    if kind is ArtifactKind.PPTX:
+        # The deck is a download artifact: force an attachment disposition
+        # instead of letting browsers try to render it inline.
+        return FileResponse(resolved, media_type=artifact.mime, filename=resolved.name)
+    return FileResponse(resolved, media_type=artifact.mime)
 
 
 @router.post("/{job_id}/retry")
