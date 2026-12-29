@@ -44,10 +44,13 @@ SUPPORTED_PLATFORMS = frozenset({"youtube", "bilibili", "local", "generic"})
 class DownloadResult:
     """What fetch_url produced for one job.
 
-    file_path is the raw media under cfg.raw_dir (audio for platform sources,
-    converted mp3 for local sources). subtitles_path is the platform subtitle
-    sidecar JSON under cfg.raw_dir, or None when the platform has no usable
-    subtitles (transcribe then falls back to ASR).
+    file_path is the raw media under cfg.raw_dir: for platform sources the
+    merged video (mp4) when the source provides one — frame extraction
+    (WP-5) needs video — falling back to audio-only for audio-only sources
+    or video-download failures; for local sources the converted mp3.
+    subtitles_path is the platform subtitle sidecar JSON under cfg.raw_dir,
+    or None when the platform has no usable subtitles (transcribe then falls
+    back to ASR).
     """
 
     file_path: str
@@ -86,6 +89,45 @@ def _write_subtitle_sidecar(cfg: JobConfig, video_id: str, result) -> str | None
     return str(path)
 
 
+def _fetch_platform_media(
+    url: str,
+    cfg: JobConfig,
+    downloader,
+    cancel_event: threading.Event | None,
+) -> tuple[AudioDownloadResult, str | None]:
+    """Metadata pass + video download (+ audio fallback) for one platform.
+
+    Returns (metadata, video_path_or_None). The metadata pass uses
+    skip_download=True (no media bytes); the video is then fetched via
+    download_video when the source provides one. Audio-only sources (or
+    video failures) fall back to the vendored audio download so
+    transcription still has material.
+    """
+    meta = downloader.download(
+        url, output_dir=str(cfg.raw_dir), skip_download=True, cancel_event=cancel_event
+    )
+    video_path: str | None = None
+    try:
+        check_cancel(cancel_event)
+        video_path = downloader.download_video(
+            url, output_dir=str(cfg.raw_dir), cancel_event=cancel_event
+        )
+    except TaskCancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — audio-only sites / video failure
+        logger.warning("视频下载失败（回退音频）: %s", exc)
+        video_path = None
+    if video_path and Path(video_path).exists() and Path(video_path).stat().st_size > 0:
+        return meta, video_path
+    # audio fallback: a real download this time (the metadata pass wrote nothing)
+    audio_meta = downloader.download(
+        url, output_dir=str(cfg.raw_dir), cancel_event=cancel_event
+    )
+    if audio_meta.file_path and Path(audio_meta.file_path).exists():
+        return audio_meta, None
+    return meta, None
+
+
 def fetch_url(
     url: str,
     cfg: JobConfig,
@@ -116,9 +158,7 @@ def fetch_url(
     else:
         downloader = GenericDownloader(proxy=cfg.proxy_url)  # type: ignore[assignment]
 
-    meta = downloader.download(  # type: ignore[attr-defined]
-        url, output_dir=str(cfg.raw_dir), cancel_event=cancel_event
-    )
+    meta, video_path = _fetch_platform_media(url, cfg, downloader, cancel_event)
 
     # Best-effort platform subtitles: never fail the download over them.
     subtitles_path: str | None = None
@@ -134,7 +174,7 @@ def fetch_url(
         logger.warning("平台字幕获取失败（降级 ASR）: %s", exc)
 
     return DownloadResult(
-        file_path=meta.file_path,
+        file_path=video_path or meta.file_path,
         platform=platform,
         title=meta.title or "",
         duration_s=meta.duration or None,
