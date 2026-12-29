@@ -10,7 +10,6 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 import backend.app.models  # noqa: F401  (register tables on Base.metadata)
 from backend.app import db as db_mod
@@ -20,11 +19,13 @@ from backend.app.main import app
 
 
 @pytest.fixture()
-def db_engine():
+def db_engine(tmp_path):
+    # File-based (not in-memory StaticPool): concurrent sessions — e.g. the
+    # SSE poller and a test thread mutating a job — then get separate
+    # connections with real transaction isolation instead of one shared one.
     engine = create_engine(
-        "sqlite://",
+        f"sqlite:///{tmp_path / 'test.db'}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
     return engine
