@@ -1,0 +1,18 @@
+# Ruff config for the engine package (overrides the root pyproject.toml for
+# files under engine/; ruff picks the nearest config per file).
+#
+# Mirrors the root [tool.ruff] settings, plus per-file ignores for the
+# vendored/port trees: they are verbatim copies of VideoNote-MCP code
+# (MIT) kept diffable against upstream, so style-only rules (line length,
+# typing modernization, import order, trailing whitespace) are relaxed
+# there. Real-error rules (F: undefined names, unused imports/variables)
+# stay enforced everywhere.
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[lint.per-file-ignores]
+"vendor/**/*.py" = ["E", "W", "I", "UP", "B"]
+"export/**/*.py" = ["E", "W", "I", "UP", "B"]

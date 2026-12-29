@@ -24,6 +24,19 @@ class LLMConfig:
 
 
 @dataclass(frozen=True)
+class GroqConfig:
+    """Groq speech-to-text endpoint (OpenAI-compatible audio.transcriptions).
+
+    Only needed when JobConfig.transcriber == "groq". The Groq API is
+    OpenAI-compatible, so base_url defaults to the public Groq endpoint.
+    """
+
+    api_key: str = field(repr=False)
+    base_url: str = "https://api.groq.com/openai/v1"
+    model: str = "whisper-large-v3"
+
+
+@dataclass(frozen=True)
 class JobConfig:
     """Everything the pipeline needs for one job.
 
@@ -39,6 +52,17 @@ class JobConfig:
     max_frames: int = 30
     frame_interval_s: int = 6
     llm: LLMConfig | None = None
+    # WP-1 additions (engine facades need them; all optional with safe defaults):
+    # - proxy_url: explicit per-job proxy for outbound fetches (YouTube/Bilibili
+    #   downloads, Groq/LLM clients). Upstream read a global proxy config file +
+    #   HTTP_PROXY env; the site passes it explicitly. None = no proxy.
+    # - model_dir: shared whisper model cache root. None falls back to
+    #   job_dir/models (correct but re-downloads per job; workers should set a
+    #   shared path, e.g. data/models).
+    # - groq: credentials/model for the "groq" transcriber engine.
+    proxy_url: str | None = None
+    model_dir: Path | None = None
+    groq: GroqConfig | None = None
 
     @property
     def raw_dir(self) -> Path:
@@ -47,3 +71,8 @@ class JobConfig:
     @property
     def gen_dir(self) -> Path:
         return self.job_dir / "gen"
+
+    @property
+    def whisper_model_dir(self) -> Path:
+        """Whisper model cache directory (HF download_root)."""
+        return (self.model_dir or (self.job_dir / "models")) / "whisper"
