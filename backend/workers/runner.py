@@ -36,6 +36,7 @@ from backend.app.config import settings
 from backend.app.models import Job, JobStatus, TransitionError
 from backend.workers.config import build_job_config
 from backend.workers.download import stage_download
+from backend.workers.frames import stage_frames
 from backend.workers.transcribe import stage_transcribe
 from engine.config import JobConfig
 from engine.vendor.exceptions.task import TaskCancelledError
@@ -79,6 +80,12 @@ STAGES: tuple[Stage, ...] = (
         from_status=JobStatus.DOWNLOADING,
         to_status=JobStatus.TRANSCRIBING,
         fn=stage_transcribe,
+    ),
+    Stage(
+        name="frames",
+        from_status=JobStatus.TRANSCRIBING,
+        to_status=JobStatus.ANALYZING_FRAMES,
+        fn=stage_frames,
     ),
 )
 
