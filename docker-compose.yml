@@ -1,0 +1,73 @@
+# MVP single-host stack (plan section 4). No nginx/frontend container yet:
+# the vite dev server serves the frontend in dev; nginx lands in WP-8.
+name: videonote
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: videonote
+      POSTGRES_PASSWORD: videonote
+      POSTGRES_DB: videonote
+    volumes:
+      - vns-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U videonote -d videonote"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - vns-redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  backend:
+    build: .
+    environment:
+      VNS_DATABASE_URL: postgresql+psycopg://videonote:videonote@postgres:5432/videonote
+      VNS_REDIS_URL: redis://redis:6379/0
+      VNS_DATA_DIR: /data
+    volumes:
+      - vns-data:/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  worker:
+    build: .
+    # Queue name contract: backend/app/queue.py QUEUE_NAME = "videonote".
+    command: rq worker videonote
+    environment:
+      VNS_DATABASE_URL: postgresql+psycopg://videonote:videonote@postgres:5432/videonote
+      VNS_REDIS_URL: redis://redis:6379/0
+      VNS_DATA_DIR: /data
+    volumes:
+      - vns-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+
+volumes:
+  vns-pgdata:
+  vns-redisdata:
+  vns-data:
