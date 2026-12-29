@@ -68,6 +68,7 @@ def test_url_source_calls_fetch_url_and_updates_row(make_job, monkeypatch, data_
     assert job.title == "Me at the zoo"
     assert job.platform == "youtube"
     assert job.duration_s == 19.0
+    assert "download complete" in job.status_message  # parked-job message
 
 
 def test_existing_media_file_skips_fetch(make_job, monkeypatch, data_dir):
