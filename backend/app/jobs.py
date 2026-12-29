@@ -10,15 +10,16 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app import queue
 from backend.app.auth import get_current_user
 from backend.app.config import settings
 from backend.app.db import get_session
-from backend.app.models import Job, SourceType, User
+from backend.app.models import Job, JobStatus, SourceType, TransitionError, User
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -159,6 +160,37 @@ class UrlJobRequest(BaseModel):
     url: str
 
 
+def _job_dict(job: Job) -> dict:
+    return {
+        "id": job.id,
+        "source_type": job.source_type.value,
+        "source_ref": job.source_ref,
+        "platform": job.platform,
+        "title": job.title,
+        "duration_s": job.duration_s,
+        "status": job.status.value,
+        "status_message": job.status_message,
+        "error_code": job.error_code,
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+    }
+
+
+def _get_owned_job(session: Session, job_id: str, user: User) -> Job:
+    """Fetch a job by id, owner only.
+
+    Non-owners get 404, never 403: job ids must not leak the existence of
+    other users' jobs.
+    """
+    job = session.get(Job, job_id)
+    if job is None or job.user_id != user.id:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "job_not_found", "message": "Job not found."},
+        )
+    return job
+
+
 _UPLOAD_CHUNK = 1024 * 1024
 
 
@@ -215,6 +247,82 @@ def create_url_job(
             },
         ) from None
     return {"job_id": job.id}
+
+
+@router.get("")
+def list_jobs(
+    user: CurrentUser,
+    session: DbSession,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    """Own jobs, newest first."""
+    rows = session.scalars(
+        select(Job)
+        .where(Job.user_id == user.id)
+        .order_by(Job.created_at.desc(), Job.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return {"items": [_job_dict(job) for job in rows], "limit": limit, "offset": offset}
+
+
+@router.get("/{job_id}")
+def get_job(job_id: str, user: CurrentUser, session: DbSession) -> dict:
+    return _job_dict(_get_owned_job(session, job_id, user))
+
+
+@router.post("/{job_id}/cancel")
+def cancel_job(job_id: str, user: CurrentUser, session: DbSession) -> dict:
+    job = _get_owned_job(session, job_id, user)
+    # MVP cancel semantics: the API only flips the status through the state
+    # machine. The worker (WP-3) checks job status at stage boundaries and
+    # stops cooperatively (cancel_event); there is no Redis kill switch yet.
+    try:
+        job.set_status(JobStatus.CANCELLED, "Cancelled by user")
+    except TransitionError:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "illegal_transition",
+                "message": f"A job in status '{job.status.value}' cannot be cancelled.",
+            },
+        ) from None
+    session.commit()
+    return _job_dict(job)
+
+
+@router.post("/{job_id}/retry")
+def retry_job(job_id: str, user: CurrentUser, session: DbSession) -> dict:
+    job = _get_owned_job(session, job_id, user)
+    if job.status is not JobStatus.FAILED:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "illegal_transition",
+                "message": f"Only failed jobs can be retried (job is '{job.status.value}').",
+            },
+        )
+    job.set_status(JobStatus.PENDING, "Retried by user")
+    session.flush()
+    try:
+        queue.enqueue("process_job", job.id)
+    except Exception:
+        # Dispatch failed: roll the status back to FAILED so the job stays
+        # retryable instead of sitting PENDING with no worker ever claiming it.
+        session.rollback()
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "queue_unavailable",
+                "message": (
+                    "The job queue is unavailable right now. "
+                    "Nothing was started; please try again."
+                ),
+            },
+        ) from None
+    session.commit()
+    return _job_dict(job)
 
 
 @router.post("/upload", status_code=201)
