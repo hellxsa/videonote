@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
+from backend.app import auth
+
 
 def create_app() -> FastAPI:
     app = FastAPI(title="VideoNote Site", version="0.1.0")
@@ -15,7 +17,7 @@ def create_app() -> FastAPI:
     def healthz() -> dict[str, str]:
         return {"status": "ok", "version": app.version}
 
-    # WP-2: app.include_router(auth.router), jobs.router, sse.router
+    app.include_router(auth.router)
     return app
 
 
