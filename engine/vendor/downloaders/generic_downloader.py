@@ -17,7 +17,11 @@ import yt_dlp
 
 from engine.vendor.downloaders.base import Downloader, DownloadQuality
 from engine.vendor.downloaders.common import ytdlp_cancel_hook, ytdlp_retry
-from engine.vendor.downloaders.youtube_downloader import _apply_browser_headers, _apply_proxy
+from engine.vendor.downloaders.youtube_downloader import (
+    _YDL_EJS_COMPONENTS,
+    _apply_browser_headers,
+    _apply_proxy,
+)
 from engine.vendor.exceptions.task import TaskCancelledError, check_cancel
 from engine.vendor.models.notes_model import AudioDownloadResult
 from engine.vendor.utils.url_safety import assert_public_http_url, sanitize_error_text
@@ -58,6 +62,10 @@ class GenericDownloader(Downloader, ABC):
             "outtmpl": output_path,
             "noplaylist": True,
             "quiet": False,
+            # SITE-FORK: yt-dlp >=2026.12 skips the EJS challenge solver download
+            # by default; without it some formats go missing even when deno is
+            # installed. See engine/VENDOR.md.
+            "remote_components": _YDL_EJS_COMPONENTS,
             "progress_hooks": [ytdlp_cancel_hook(cancel_event)],
         }
         if skip_download:
@@ -122,6 +130,7 @@ class GenericDownloader(Downloader, ABC):
             "noplaylist": True,
             "quiet": False,
             "merge_output_format": "mp4",
+            "remote_components": _YDL_EJS_COMPONENTS,  # SITE-FORK, see above
             "progress_hooks": [ytdlp_cancel_hook(cancel_event)],
         }
         if self._cookie:

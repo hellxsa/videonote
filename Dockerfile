@@ -9,6 +9,20 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg curl \
     && rm -rf /var/lib/apt/lists/*
 
+# yt-dlp EJS runtime: without it yt-dlp logs "No supported JavaScript runtime
+# could be found" and some videos lose formats (WP-3 finding). The install
+# script needs unzip; it is installed and purged in the same layer so the
+# runtime ships without the tooling. The version check fails the build loudly
+# instead of shipping a silently missing runtime.
+ENV DENO_INSTALL=/usr/local
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends unzip \
+    && curl -fsSL https://deno.land/install.sh | sh \
+    && deno --version \
+    && apt-get purge -y unzip \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 WORKDIR /app

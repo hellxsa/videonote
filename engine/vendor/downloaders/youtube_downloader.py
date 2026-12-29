@@ -18,6 +18,13 @@ from engine.vendor.utils.url_safety import assert_public_http_url, sanitize_url
 
 logger = logging.getLogger(__name__)
 
+# SITE-FORK (WP-3 integration): yt-dlp >=2026.12 no longer downloads the EJS
+# challenge-solver script by default ("remote components"). Without it, YouTube
+# extraction logs "n challenge solving failed" and some formats go missing even
+# when a JS runtime (deno, shipped in the worker image) is present. Enabling
+# ejs:github lets yt-dlp fetch the solver from the official release channel.
+_YDL_EJS_COMPONENTS = ["ejs:github"]
+
 
 def _apply_proxy(ydl_opts: dict, proxy: Optional[str] = None) -> dict:
     """YouTube 在国内需要代理。NEUTRALIZED：上游读全局代理配置
@@ -71,16 +78,18 @@ def _apply_js_challenge(ydl_opts: dict, enabled: bool = True) -> dict:
 
     - EJS 远程组件：yt-dlp 默认**不下载** challenge solver 脚本，须显式允许
       `ejs:github`，否则报「The page needs to be reloaded」；
-    - node runtime：自动检测在 uvx 隔离环境下不可靠（node 在 PATH 也找不到），
-      显式指定 `{'node': {}}` 才生效。
-    缺任一条件，即使有登录 cookie + 代理也会失败。
+    - JS runtime：SITE-FORK（2026-12-29）——上游强制 `{'node': {}}`（uvx 隔离
+      环境下 node 自动检测不可靠）；站点部署在 worker 容器内，镜像显式安装
+      deno，容器内自动检测已实测有效（deno eval + 裸 yt-dlp 提取均通过），
+      故改为不指定 js_runtimes、交给 yt-dlp 自动检测。本机无 runtime 时
+      yt-dlp 告警并降级（部分格式缺失），不影响无 challenge 的视频。
+    缺远程组件时，即使有登录 cookie + 代理也会失败。
     enabled=False 关闭远程组件拉取（#142 A4）。
     """
     if enabled:
         # 只允许 yt-dlp 内置的白名单组件名（远端来源与 hash 校验由 yt-dlp 负责）；
         # 不接受 env 拼进任意组件名——否则环境变量会成为注入外部代码的入口
-        ydl_opts['remote_components'] = ['ejs:github']
-        ydl_opts['js_runtimes'] = {'node': {}}
+        ydl_opts['remote_components'] = list(_YDL_EJS_COMPONENTS)
     else:
         logger.info("EJS 已关闭：不启用远程组件（带 JS challenge 的 YouTube 视频将失败）")
     return ydl_opts

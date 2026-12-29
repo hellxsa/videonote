@@ -57,11 +57,11 @@
 | `gpt/universal_gpt.py` | ① 删除 `env_int("OPENAI_MAX_REQUEST_BYTES"/"OPENAI_MAX_TOKENS_PER_CHUNK"/"OPENAI_RETRY_ATTEMPTS")` 与 `_env_float("OPENAI_RETRY_BACKOFF_SECONDS")` → 同名构造参数（默认值同上游）。② checkpoint 目录删除 `os.getenv("NOTE_OUTPUT_DIR")` + `get_data_dir()` 兜底与 import 期 `mkdir` → 构造参数 `checkpoint_dir`；`None` = 禁用 checkpoint（`_load/_save/_clear/_checkpoint_path` 全部加 guard）。 |
 | `gpt/provider/OpenAI_compatible_provider.py` | 新增 `proxy_url` 透传（上游经 openai_client 读全局代理配置）。 |
 | `downloaders/base.py` | 删除 `__init__` 的 `self.cache_data = get_data_dir()`（读 `VIDEONOTE_DATA_DIR` + mkdir）；子类 `download()/download_video()` 的 `get_data_dir()/cache_data` 兜底改为缺省 `raise ValueError`（必须显式 output_dir）。 |
-| `downloaders/youtube_downloader.py` | ① 删除 `CookieConfigManager`（读 `VIDEONOTE_CONFIG_DIR/downloader.json`）与 `cookiesfrombrowser` 浏览器登录态路径（服务端无本机浏览器会话）→ 构造参数 `cookie/proxy/user_agent/ejs`。② `_apply_proxy` 删除 `ProxyConfigManager` → `proxy` 参数。③ `_apply_browser_headers` 删除 `VIDEONOTE_YTDLP_UA` env → `user_agent` 参数。④ `_ejs_enabled` 删除 `VIDEONOTE_YTDLP_EJS` env → `_apply_js_challenge(opts, enabled)` 参数（构造参数 `ejs`，默认开）。⑤ `download_subtitles` 把 `self._proxy` 传给 `YouTubeSubtitleFetcher`。 |
+| `downloaders/youtube_downloader.py` | ① 删除 `CookieConfigManager`（读 `VIDEONOTE_CONFIG_DIR/downloader.json`）与 `cookiesfrombrowser` 浏览器登录态路径（服务端无本机浏览器会话）→ 构造参数 `cookie/proxy/user_agent/ejs`。② `_apply_proxy` 删除 `ProxyConfigManager` → `proxy` 参数。③ `_apply_browser_headers` 删除 `VIDEONOTE_YTDLP_UA` env → `user_agent` 参数。④ `_ejs_enabled` 删除 `VIDEONOTE_YTDLP_EJS` env → `_apply_js_challenge(opts, enabled)` 参数（构造参数 `ejs`，默认开）。⑤ `download_subtitles` 把 `self._proxy` 传给 `YouTubeSubtitleFetcher`。⑥ SITE-FORK（2026-12-29，WP-3 集成）：`_apply_js_challenge` 移除强制 `js_runtimes={'node':{}}`——上游因 uvx 隔离环境 node 自动检测不可靠而强制 node；站点 worker 容器显式安装 deno，容器内 yt-dlp 自动检测已实测有效（裸提取 25 formats 无警告），改为不指定 runtime 交给自动检测；`remote_components` 收敛到 `_YDL_EJS_COMPONENTS` 常量（generic 导入复用）。 |
 | `downloaders/youtube_subtitle.py` | `YouTubeSubtitleFetcher.__init__` 删除 `ProxyConfigManager` → `proxy` 参数。 |
 | `downloaders/bilibili_subtitle.py` | `BilibiliSubtitleFetcher.__init__` 删除 `CookieConfigManager` → `cookie` 参数（MVP 公开视频可为空；AI 字幕需 SESSDATA，缺省降级 ASR）。 |
 | `downloaders/bilibili_downloader.py` | ① 删除 `CookieConfigManager` → 构造参数 `cookie`。② `download_subtitles` 的 cookie 检查改读 `self._cookie`，`BilibiliSubtitleFetcher` 传 cookie。③ `download()/download_video()` 的 `get_data_dir()/cache_data` 兜底改 raise。 |
-| `downloaders/generic_downloader.py` | 删除 `CookieConfigManager`（generic 槽位 cookie）与 `_get_cookie` 惰性读 → 构造参数 `cookie/proxy`；`get_data_dir()` 兜底改 raise。 |
+| `downloaders/generic_downloader.py` | 删除 `CookieConfigManager`（generic 槽位 cookie）与 `_get_cookie` 惰性读 → 构造参数 `cookie/proxy`；`get_data_dir()` 兜底改 raise。SITE-FORK（2026-12-29）：两处 ydl_opts 增加 `remote_components=_YDL_EJS_COMPONENTS`（自 youtube_downloader 导入）——yt-dlp >=2026.12 默认不下载 EJS challenge solver，不启用则即使镜像内有 deno 也会 "challenge solving failed"。 |
 | `downloaders/local_downloader.py` | ① **CUT** `video_helper.save_cover_to_static`（封面拷全局 static 目录：读 `VIDEONOTE_DATA_DIR`/兜底 CWD，返回 Web 前端 `file://` URI）——站点无 static 约定：封面落 `output_dir/covers/`，`cover_url` 给本地路径。② `extract_cover/convert_to_mp3` 的 `get_data_dir()` 兜底改 raise（必须显式目录）。 |
 | `downloaders/partial.py` | ① **CUT** `_short_media()`（xiaohongshu/douyin/kuaishou 登录受限平台分支，含对三个被排除下载器的延迟 import）。② `resolve_media` 删除 `ProxyConfigManager` 延迟 import → `proxy` 参数；删除 xhs/douyin/ks 平台分支。③ `import av` 保持延迟（站点未锁 PyAV 业务依赖；仅区间读取功能用到，见「缺失依赖」）。 |
 | `export/exporter.py` | ① **CUT** `task_manifest.record_task_paths`（MCP 任务产物清单；站点由 backend worker 写 `data/jobs/<id>/manifest.json`）。② `out_dir=None` 经 `get_note_dir()`（读 `NOTE_OUTPUT_DIR`）的缺省路径删除 → 必须显式传。③ json 导出文件名保持上游 `transcript.export.json`（保护 `gen/transcript.json` 缓存，上游 #122 A2 同款）。 |
@@ -129,11 +129,10 @@ facade 的平台白名单使其不可达）、`utils/media_source.py`、
 
 ## 已知偏差与待办（给后续 WP / lead）
 
-1. **PyAV 版本冲突（已绕过，建议修锁）**：本站 `uv.lock` 锁 `av==19.1.0`，
-   faster-whisper 1.2.1 的 `decode_audio` 传 `metadata_errors` kwarg 会被拒
-   （上游锁 `av==18.0.0`）。engine 已用 ffmpeg 解码 ndarray 绕过
-   （`whisper._decode_audio_16k`）。**建议 lead 将锁调整为 `av>=12,<19`**
-   （或升级 faster-whisper 至修复版），之后可移除 workaround。
+1. **PyAV 版本冲突（已修锁，2026-12-29 commit b1d741b）**：站点锁已改为
+   `av>=16,<19`（实锁 18.1.1）。engine 的 ffmpeg 解码 workaround
+   （`whisper._decode_audio_16k`）保留——它同样支持取消传播，且避免
+   PyAV 大版本 API 漂移；上游同步时勿当冗余删除。
 2. **`downloaders/partial.py` 的区间读取**依赖 `av`（PyAV）——延迟 import，
    模块加载不需要；WP-3 若启用该功能需把 `av>=12,<19` 加入依赖（与第 1 条同解）。
 3. **MPS**：`JobConfig.whisper_device="mps"` 当前回退 CPU 并打 warning
