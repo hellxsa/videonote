@@ -23,6 +23,10 @@ dependencies = [
     # engine: vendored pipeline from VideoNote-MCP (see engine/VENDOR.md once WP-1 lands)
     "yt-dlp>=2025.3.31",
     "faster-whisper>=1.2.0",
+    # PyAV 19 breaks faster-whisper 1.2.1's av.open(metadata_errors=...) call
+    # (WP-1 finding; engine works around it via ffmpeg decode, this pin keeps
+    # the native path and partial.py's lazy av import viable too).
+    "av>=16,<19",
     "openai>=1.70.0",
     "youtube-transcript-api>=1.0.0",
     "ffmpeg-python>=0.2.0",
@@ -30,6 +34,8 @@ dependencies = [
     "requests>=2.32.3",
     "httpx>=0.28.1",
     "python-dotenv>=1.1.0",
+    # WP-7: slides.json -> .pptx renderer
+    "python-pptx>=1.0.0",
 ]
 
 [dependency-groups]
