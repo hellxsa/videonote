@@ -1,0 +1,233 @@
+"""Stage runner — the single RQ task that drives a job through the pipeline.
+
+Design (WP-3 kickoff, docs/CONTRACTS.md state machine):
+
+- ONE RQ task, ``process_job(job_id)``, walks an ordered list of stages. A
+  stage is (name, from_status, to_status, fn). The runner finds the first
+  stage whose ``from_status`` matches the job's current status, flips the
+  status at stage START (legal edges for the chain
+  PENDING->DOWNLOADING->TRANSCRIBING->ANALYZING_FRAMES->GENERATING_NOTE->
+  GENERATING_PPT->DONE), then runs ``stage.fn(job_id, cfg, cancel_event)``.
+- Resume: when no stage STARTS at the current status but a stage ENDS at it
+  (``to_status``), that stage re-runs WITHOUT a status flip. This is crash
+  recovery: a worker killed mid-stage leaves the job at ``to_status``; the
+  orphan sweeper re-enqueues it and the (idempotent) stage re-runs. It also
+  makes duplicate enqueues harmless.
+- Short-lived DB sessions only — no session is held while stage work runs
+  (lesson of commit f67d737: never hold a DB connection during long work).
+- A cancel-watcher thread polls the job row every ~5s; on CANCELLED it sets
+  the stage's cancel_event, and it touches ``updated_at`` every poll as a
+  heartbeat so the sweeper never reclaims a job a live worker is working on.
+- Stage exceptions: engine errors carry a stable ``code`` -> jobs.error_code
+  (e.g. ``platform_unsupported``); anything else gets ``worker_error``.
+  ``TaskCancelledError`` is quiet — the API owns the CANCELLED status.
+- Terminal statuses (DONE/FAILED/CANCELLED) and unknown ids are no-ops.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from backend.app import db as db_mod
+from backend.app.config import settings
+from backend.app.models import Job, JobStatus, TransitionError
+from backend.workers.config import build_job_config
+from backend.workers.download import stage_download
+from engine.config import JobConfig
+from engine.vendor.exceptions.task import TaskCancelledError
+
+logger = logging.getLogger(__name__)
+
+TERMINAL_STATUSES = frozenset({JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED})
+
+# Cancel watcher poll interval. The 30s cancellation bar (plan WP-3) needs
+# poll + engine boundary checks well under 30s; 5s leaves ample headroom.
+CANCEL_POLL_INTERVAL_S = 5.0
+
+# Fallback for exceptions without a stable code attribute. Engine errors
+# carry one (engine/errors.py); e.g. PlatformUnsupportedError.code ==
+# "platform_unsupported" lands in jobs.error_code unchanged.
+DEFAULT_ERROR_CODE = "worker_error"
+
+
+@dataclass(frozen=True)
+class Stage:
+    """One pipeline stage. fn signature: (job_id, cfg, cancel_event) -> None."""
+
+    name: str
+    from_status: JobStatus
+    to_status: JobStatus
+    fn: Callable[[str, JobConfig, threading.Event], None]
+
+
+# WP-3 ships ONE stage. Later work packages APPEND to this list (transcribe:
+# DOWNLOADING->TRANSCRIBING, frames: ->ANALYZING_FRAMES, note: ->
+# GENERATING_NOTE, ppt: ->GENERATING_PPT->DONE); keep it a plain
+# module-level constant so the order stays reviewable.
+STAGES: tuple[Stage, ...] = (
+    Stage(
+        name="download",
+        from_status=JobStatus.PENDING,
+        to_status=JobStatus.DOWNLOADING,
+        fn=stage_download,
+    ),
+)
+
+
+def _find_stage(status: JobStatus) -> tuple[Stage | None, bool]:
+    """Return (stage, is_resume) for the job's current status.
+
+    A stage whose from_status == status starts fresh; a stage whose to_status
+    == status re-runs without a status flip (crash recovery / duplicate
+    enqueue). Stages match in list order; fresh starts win over resumes.
+    """
+    for stage in STAGES:
+        if stage.from_status is status:
+            return stage, False
+    for stage in STAGES:
+        if stage.to_status is status:
+            return stage, True
+    return None, False
+
+
+def _claim(job_id: str) -> tuple[Stage, bool] | None:
+    """Short session: load the job, resolve its stage, flip status at start."""
+    with db_mod.SessionLocal() as session:
+        job = session.get(Job, job_id)
+        if job is None:
+            logger.warning("process_job: job %s not found; ignoring", job_id)
+            return None
+        if job.status in TERMINAL_STATUSES:
+            logger.info(
+                "process_job: job %s is %s; nothing to do", job_id, job.status.value
+            )
+            return None
+        stage, resume = _find_stage(job.status)
+        if stage is None:
+            # Parked at a status whose stage lands in a later WP: leave the
+            # status alone and say so clearly.
+            job.status_message = (
+                f"no pipeline stage implemented for status '{job.status.value}' yet"
+            )[:512]
+            session.commit()
+            logger.info("process_job: job %s parked at %s", job_id, job.status.value)
+            return None
+        if resume:
+            logger.info(
+                "process_job: job %s re-running stage '%s' (resume at %s)",
+                job_id,
+                stage.name,
+                job.status.value,
+            )
+        else:
+            job.set_status(stage.to_status, f"stage '{stage.name}' started")
+            session.commit()
+        return stage, resume
+
+
+def _mark_failed(job_id: str, stage_name: str, exc: BaseException) -> None:
+    """FAILED + stable error_code + truncated error_detail, in one commit."""
+    with db_mod.SessionLocal() as session:
+        job = session.get(Job, job_id)
+        if job is None or job.status in TERMINAL_STATUSES:
+            # The API may have cancelled concurrently: CANCELLED is the truth.
+            return
+        code = getattr(exc, "code", None) or DEFAULT_ERROR_CODE
+        detail = f"{type(exc).__name__}: {exc}"[:512]
+        try:
+            job.set_status(JobStatus.FAILED, f"stage '{stage_name}' failed: {detail}")
+        except TransitionError:
+            logger.exception(
+                "process_job: illegal FAILED transition for job %s", job_id
+            )
+            return
+        job.error_code = code
+        job.error_detail = detail
+        session.commit()
+
+
+def _touch(job_id: str) -> None:
+    """Freshness marker after a stage run (sweeper bookkeeping).
+
+    A job parked at a not-yet-implemented status stays "active"; touching
+    updated_at here keeps the sweeper's re-enqueue cycle at the stale
+    threshold instead of every sweep tick.
+    """
+    with db_mod.SessionLocal() as session:
+        job = session.get(Job, job_id)
+        if job is None or job.status in TERMINAL_STATUSES:
+            return
+        job.updated_at = datetime.now(UTC)
+        session.commit()
+
+
+def _cancel_watcher(
+    job_id: str, cancel_event: threading.Event, stop_event: threading.Event
+) -> None:
+    """Poll the job row; set cancel_event on CANCELLED; heartbeat updated_at.
+
+    Runs in its own thread for the duration of one stage. Touching
+    ``updated_at`` every poll is the heartbeat: a live worker never looks
+    stale to the orphan sweeper; a dead worker's job does (after the stale
+    threshold) — exactly the crash-recovery signal.
+    """
+    interval = CANCEL_POLL_INTERVAL_S
+    while not stop_event.wait(interval):
+        try:
+            with db_mod.SessionLocal() as session:
+                job = session.get(Job, job_id)
+                if job is None:
+                    break
+                job.updated_at = datetime.now(UTC)
+                if job.status is JobStatus.CANCELLED:
+                    session.commit()
+                    logger.info(
+                        "cancel watcher: job %s cancelled; stopping stage", job_id
+                    )
+                    cancel_event.set()
+                    break
+                session.commit()
+        except Exception:
+            # A DB blip must not kill the watcher: keep polling until stop.
+            logger.exception("cancel watcher: poll failed for job %s", job_id)
+    logger.debug("cancel watcher stopped for job %s", job_id)
+
+
+def process_job(job_id: str) -> None:
+    """RQ entry point (queued as backend.workers.tasks.process_job).
+
+    Idempotent: terminal jobs and unknown ids are no-ops; duplicate enqueues
+    re-run the matching stage, and stages are written to be re-runnable.
+    """
+    claimed = _claim(job_id)
+    if claimed is None:
+        return
+    stage, _resume = claimed
+
+    cancel_event = threading.Event()
+    stop_watcher = threading.Event()
+    watcher = threading.Thread(
+        target=_cancel_watcher,
+        args=(job_id, cancel_event, stop_watcher),
+        name=f"cancel-watch-{job_id[:8]}",
+        daemon=True,
+    )
+    watcher.start()
+    try:
+        cfg = build_job_config(settings.data_dir / "jobs" / job_id)
+        cfg.job_dir.mkdir(parents=True, exist_ok=True)
+        stage.fn(job_id, cfg, cancel_event)
+        logger.info("process_job: job %s finished stage '%s'", job_id, stage.name)
+    except TaskCancelledError:
+        # The API owns CANCELLED; the stage stopped cooperatively. Quiet.
+        logger.info("process_job: job %s cancelled during stage '%s'", job_id, stage.name)
+    except Exception as exc:
+        logger.exception("process_job: job %s failed in stage '%s'", job_id, stage.name)
+        _mark_failed(job_id, stage.name, exc)
+    finally:
+        stop_watcher.set()
+        watcher.join(timeout=2 * CANCEL_POLL_INTERVAL_S + 5)
+        _touch(job_id)

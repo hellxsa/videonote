@@ -1,16 +1,12 @@
 """RQ task entry points.
 
-Worker command: rq worker videonote
+Worker command (docker-compose.yml): rq worker videonote, with the orphan
+sweeper (backend/workers/sweeper.py) running beside it in the same container.
 Tasks are enqueued by dotted path from backend.app.queue.enqueue().
+
+process_job lives in backend/workers/runner.py (the stage runner); this
+module is its stable RQ address.
 """
 from __future__ import annotations
 
-
-def process_job(job_id: str) -> None:
-    """Run one job through the engine pipeline stages.
-
-    Placeholder until WP-3: claim the job, move PENDING -> DOWNLOADING,
-    then download / transcribe / frames / note / ppt via engine facades,
-    registering artifacts as each stage lands.
-    """
-    raise NotImplementedError(f"process_job({job_id}) lands in WP-3")
+from backend.workers.runner import process_job  # noqa: F401

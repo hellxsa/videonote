@@ -98,3 +98,47 @@ def make_url_job(client, auth_headers, enqueue_mock, data_dir):
     )
     assert resp.status_code == 201, resp.text
     return resp.json()
+
+
+@pytest.fixture()
+def worker_db(db_engine, monkeypatch):
+    """Point the worker modules (runner/sweeper/download) at the test DB.
+
+    They read db_mod.SessionLocal at call time, so one patch covers all of
+    them — same mechanism the app fixtures use.
+    """
+    factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    monkeypatch.setattr(db_mod, "SessionLocal", factory)
+    return factory
+
+
+@pytest.fixture()
+def make_job(worker_db, data_dir):
+    """Factory creating Job rows in the test DB; returns a (job_id) factory.
+
+    Defaults to a URL job; kwargs override source_type/source_ref/status.
+    data_dir is patched so worker-built JobConfigs point at the temp dir.
+    """
+    import uuid
+
+    from backend.app.models import Job, SourceType, User
+
+    def _make(**kwargs: object) -> str:
+        defaults: dict = {
+            "source_type": SourceType.URL,
+            "source_ref": "https://www.youtube.com/watch?v=test",
+            "platform": "youtube",
+        }
+        defaults.update(kwargs)
+        with db_mod.SessionLocal() as s:
+            user = User(
+                email=f"user-{uuid.uuid4().hex[:12]}@example.com", password_hash="x"
+            )
+            s.add(user)
+            s.flush()
+            job = Job(user_id=user.id, **defaults)
+            s.add(job)
+            s.commit()
+            return job.id
+
+    return _make
