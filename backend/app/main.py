@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
-from backend.app import auth, jobs
+from backend.app import auth, jobs, sse
 
 
 def create_app() -> FastAPI:
@@ -19,6 +19,7 @@ def create_app() -> FastAPI:
 
     app.include_router(auth.router)
     app.include_router(jobs.router)
+    app.include_router(sse.router)
     return app
 
 
