@@ -16,11 +16,13 @@ from engine.config import JobConfig, LLMConfig
 from engine.errors import LLMNotConfiguredError, NoteMissingError, SlidesInvalidError
 from engine.slides import (
     BULLET_MAX,
+    FRAME_REF_LIMIT,
     MAX_BULLETS,
     SLIDE_TITLE_MAX,
     SlidesResult,
     SlidesSpec,
     available_frame_refs,
+    cap_frame_refs,
     generate_slides,
     validate_slides_text,
 )
@@ -207,6 +209,21 @@ def test_available_frame_refs_relative_to_gen(tmp_path):
     assert available_frame_refs(None, gen) == []
     # Odd path outside gen/ falls back to the basename (defensive).
     assert available_frame_refs({"frames": ["/elsewhere/x.jpg"]}, gen) == ["x.jpg"]
+
+
+def test_cap_frame_refs_even_spacing():
+    refs = [f"frames/frame_{i:02d}_00.jpg" for i in range(60)]
+    capped = cap_frame_refs(refs)
+    assert len(capped) == FRAME_REF_LIMIT
+    # First and last survive; order preserved; no duplicates.
+    assert capped[0] == refs[0] and capped[-1] == refs[-1]
+    assert len(set(capped)) == len(capped)
+    indices = [refs.index(r) for r in capped]
+    assert indices == sorted(indices)
+    # Short lists pass through untouched.
+    short = refs[:5]
+    assert cap_frame_refs(short) == short
+    assert cap_frame_refs([]) == []
 
 
 # ---------------------------------------------------------------------------

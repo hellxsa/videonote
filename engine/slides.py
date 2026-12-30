@@ -78,6 +78,10 @@ BULLET_MAX = 120
 NOTES_MAX = 600
 MIN_SLIDES = 1
 MAX_SLIDES = 40  # the prompt asks 8-20 typical; this is the hard ceiling
+# How many frame candidates the prompt offers for image slides (evenly
+# spaced out of the full list — see cap_frame_refs; live WP-7 probing:
+# long lists make the model fabricate filenames instead of copying).
+FRAME_REF_LIMIT = 16
 
 
 class SlideSpec(BaseModel):
@@ -138,9 +142,11 @@ _SLIDES_PROMPT_TEMPLATE = (
     '（3-6 条要点），过渡或总结性章节可用 layout="section"（只需 title）。\n'
     '3. 笔记「金句引用」中最有代表性的 1-3 句做成 layout="quote" 页：引文放在 bullets '
     "数组里（只放 1 条，不超过 120 字），time_ref 填该引语的时间戳（秒）。\n"
-    '4. 选择 2-4 张最有代表性的画面做成配图页：layout="image-right"（左文右图，3-5 条短要点）'
-    '或 layout="image-full"（全屏大图，配一句标题）。image 字段必须从下方【可用帧文件列表】中'
-    "原样选取，禁止编造或改写路径。\n"
+    '4. 【硬性要求】只要【可用帧文件列表】非空，就必须包含 2-4 张配图页：'
+    'layout="image-right"（左文右图，3-5 条短要点）或 layout="image-full"（全屏大图，配一句标题）。'
+    "image 字段必须从下方【可用帧文件列表】中逐字复制一个路径——不要改写、不要拼接、不要编造。"
+    "只有列表为空（纯音频）时才允许所有 image 为 null。\n"
+    "{image_example}"
     "5. 常规内容总共 8-20 张幻灯片；笔记特别长时最多 30 张。\n"
     "6. 每张幻灯片可填 notes（演讲者备注，不超过 600 字）与 time_ref"
     "（对应视频时间戳，单位秒，可选）。\n"
@@ -156,6 +162,7 @@ _SLIDES_PROMPT_TEMPLATE = (
     "2. 每页 title 不超过 60 字；bullets 不超过 8 条、每条不超过 120 字。\n"
     "3. image 只能取【可用帧文件列表】中的路径；列表为空时所有 image 必须为 null。\n"
     "4. 幻灯片内容只能来自下方视频笔记，禁止编造事实、数字或时间戳。\n"
+    "5. 【可用帧文件列表】非空时，slides 中至少 2 张的 image 字段非 null（配图是硬性要求）。\n"
     "\n"
     "【可用帧文件列表】（image 字段唯一允许的取值，相对 gen/ 目录）\n"
     "{frames_list}\n"
@@ -226,6 +233,31 @@ def available_frame_refs(frames_meta: dict | None, gen_dir: Path) -> list[str]:
             seen.add(ref)
             refs.append(ref)
     return refs
+
+
+def cap_frame_refs(refs: list[str], limit: int = FRAME_REF_LIMIT) -> list[str]:
+    """Evenly-spaced subset of the available refs (order preserved).
+
+    The frames stage can leave dozens of frames (interval + scene frames);
+    a 60-entry list makes verbatim copying error-prone for the model (it
+    starts fabricating plausible ``frame_{mm}_{ss}.jpg`` names instead —
+    observed live in WP-7 probing). A deck needs 2-4 image slides, so
+    ~16 evenly-spaced candidates keep copy fidelity high without biasing
+    the pick. Validation uses the SAME capped list, so the contract stays
+    single-sourced.
+    """
+    n = len(refs)
+    if n <= limit:
+        return list(refs)
+    picks: list[str] = []
+    seen: set[str] = set()
+    for i in range(limit):
+        idx = round(i * (n - 1) / (limit - 1))
+        ref = refs[idx]
+        if ref not in seen:
+            seen.add(ref)
+            picks.append(ref)
+    return picks
 
 
 def _frame_timeline_text(frame_refs: list[str]) -> str:
@@ -363,13 +395,22 @@ def _build_prompt(
     title_block = title if title else "（未提供标题：请根据笔记内容自拟一个简洁的标题页标题）"
     if frame_refs:
         frames_list = "\n".join(frame_refs)
+        # Copy-fidelity anchor: show two exact entries the model may use
+        # verbatim (live WP-7 probing: without this the model invents
+        # plausible frame names instead of copying list entries).
+        example = (
+            f"（示例：列表中若含 {frame_refs[0]}，image 字段就写 \"{frame_refs[0]}\"，"
+            f"含 frames/ 前缀、逐字一致；若含 {frame_refs[-1]}，就写 \"{frame_refs[-1]}\"。）\n"
+        )
     else:
         frames_list = "无（纯音频内容；所有幻灯片的 image 必须为 null）"
+        example = ""
     return _SLIDES_PROMPT_TEMPLATE.format(
         title_block=title_block,
         frames_list=frames_list,
         frame_timeline=_frame_timeline_text(frame_refs),
         note_text=note_text,
+        image_example=example,
     )
 
 
@@ -404,7 +445,7 @@ def generate_slides(
             "LLM 网关未配置：需要 VNS_LLM_BASE_URL 与 VNS_LLM_API_KEY"
         )
     note_text = _load_note_text(note_path)
-    frame_refs = available_frame_refs(frames_meta, cfg.gen_dir)
+    frame_refs = cap_frame_refs(available_frame_refs(frames_meta, cfg.gen_dir))
 
     provider = OpenAICompatibleProvider(
         api_key=cfg.llm.api_key,
