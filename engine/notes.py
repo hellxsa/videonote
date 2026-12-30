@@ -57,7 +57,6 @@ from engine.errors import (
     EngineError,
     LLMEmptyContentError,
     LLMNotConfiguredError,
-    NoteError,
 )
 from engine.frames import _filename_seconds
 from engine.vendor.exceptions.task import check_cancel
