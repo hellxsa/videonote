@@ -241,16 +241,22 @@ def _llm_cfg(tmp_path) -> JobConfig:
 
 
 def test_note_stage_appended_after_frames():
+    # WP-7: ppt is appended after note — note is no longer the final stage.
     stages = [(s.name, s.from_status, s.to_status) for s in runner.STAGES]
-    assert stages[-2] == (
+    assert stages[-3] == (
         "frames",
         JobStatus.TRANSCRIBING,
         JobStatus.ANALYZING_FRAMES,
     )
-    assert stages[-1] == (
+    assert stages[-2] == (
         "note",
         JobStatus.ANALYZING_FRAMES,
         JobStatus.GENERATING_NOTE,
+    )
+    assert stages[-1] == (
+        "ppt",
+        JobStatus.GENERATING_NOTE,
+        JobStatus.GENERATING_PPT,
     )
 
 
@@ -265,7 +271,10 @@ def test_runner_picks_note_for_analyzing_frames_job(make_job, monkeypatch, data_
 
     assert len(capture) == 1
     assert capture[0]["cfg"].job_dir == data_dir / "jobs" / job_id
-    assert _row(job_id).status is JobStatus.DONE  # note is the final stage
+    # WP-7: note is no longer the final stage — the job PARKS at
+    # GENERATING_NOTE for the ppt stage instead of reaching DONE.
+    assert _row(job_id).status is JobStatus.GENERATING_NOTE
+    assert _row(job_id).status_message.startswith("note generated")
 
 
 # ---------------------------------------------------------------------------
@@ -800,7 +809,9 @@ def test_frames_crash_handoff_completes_frames_then_note(
     assert (data_dir / "jobs" / job_id / "gen" / "frames" / ".done").is_file()
     assert len(capture) == 1
     assert capture[0]["frames_meta"]["count"] == 1
-    assert _row(job_id).status is JobStatus.DONE
+    # WP-7: the handoff completes frames + note, then the job parks at
+    # GENERATING_NOTE for the ppt stage (note is no longer final).
+    assert _row(job_id).status is JobStatus.GENERATING_NOTE
     assert _row(job_id).status_message.startswith("note generated")
 
 
@@ -810,7 +821,11 @@ def test_frames_crash_handoff_completes_frames_then_note(
 
 
 def test_final_stage_completion_reaches_done(make_job, monkeypatch, data_dir):
-    # note IS the last stage: a completed note run (fresh) reaches DONE.
+    # Pin STAGES to the WP-6 era (note last): a completed note run reaches
+    # DONE. With the real (WP-7) STAGES the job parks at GENERATING_NOTE —
+    # covered by test_later_stage_in_stages_keeps_job_at_generating_note and
+    # the ppt stage's own tests.
+    monkeypatch.setattr(runner, "STAGES", runner.STAGES[:4])
     job_id = make_job(status=JobStatus.ANALYZING_FRAMES)
     _write_frames_marker(job_id, data_dir)
     _write_transcript(job_id, data_dir)
@@ -859,6 +874,10 @@ def test_later_stage_in_stages_keeps_job_at_generating_note(
 def test_skip_path_self_heals_to_done(make_job, monkeypatch, data_dir):
     # A job parked at GENERATING_NOTE by a pre-rule run (note.md already on
     # disk): resume match -> idempotent skip -> final-stage rule -> DONE.
+    # Pin STAGES to the WP-6 era (note last) so the NOTE skip path is the
+    # one under test; with the real (WP-7) STAGES a GENERATING_NOTE job
+    # fresh-starts the ppt stage instead.
+    monkeypatch.setattr(runner, "STAGES", runner.STAGES[:4])
     job_id = make_job(status=JobStatus.GENERATING_NOTE)
     _write_frames_marker(job_id, data_dir)
     _write_transcript(job_id, data_dir)

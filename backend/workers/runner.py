@@ -43,6 +43,7 @@ from backend.workers.config import build_job_config
 from backend.workers.download import stage_download
 from backend.workers.frames import stage_frames
 from backend.workers.note import stage_note
+from backend.workers.ppt import stage_ppt
 from backend.workers.transcribe import stage_transcribe
 from engine.config import JobConfig
 from engine.vendor.exceptions.task import TaskCancelledError
@@ -74,6 +75,8 @@ class Stage:
 # Work packages APPEND to this list (transcribe: WP-4, frames: WP-5, note: ->
 # GENERATING_NOTE, ppt: -> GENERATING_PPT -> DONE); keep it a plain
 # module-level constant so the order stays reviewable.
+# WP-7 landed: ppt is now the final stage — the generic final-stage rule
+# (_complete_final_stage) flips GENERATING_PPT -> DONE automatically.
 STAGES: tuple[Stage, ...] = (
     Stage(
         name="download",
@@ -98,6 +101,12 @@ STAGES: tuple[Stage, ...] = (
         from_status=JobStatus.ANALYZING_FRAMES,
         to_status=JobStatus.GENERATING_NOTE,
         fn=stage_note,
+    ),
+    Stage(
+        name="ppt",
+        from_status=JobStatus.GENERATING_NOTE,
+        to_status=JobStatus.GENERATING_PPT,
+        fn=stage_ppt,
     ),
 )
 

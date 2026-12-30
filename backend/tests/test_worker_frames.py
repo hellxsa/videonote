@@ -228,6 +228,7 @@ def test_stage_order_is_download_transcribe_frames():
         ("transcribe", JobStatus.DOWNLOADING, JobStatus.TRANSCRIBING),
         ("frames", JobStatus.TRANSCRIBING, JobStatus.ANALYZING_FRAMES),
         ("note", JobStatus.ANALYZING_FRAMES, JobStatus.GENERATING_NOTE),
+        ("ppt", JobStatus.GENERATING_NOTE, JobStatus.GENERATING_PPT),
     ]
 
 
