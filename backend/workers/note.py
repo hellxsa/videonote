@@ -46,7 +46,8 @@ from backend.app.models import Artifact, ArtifactKind, Job
 from backend.workers.common import TERMINAL_STATUSES, upsert_artifact
 from backend.workers.frames import DONE_MARKER_NAME, stage_frames
 from engine.config import JobConfig
-from engine.notes import LLMNotConfiguredError, NoteResult, generate_note
+from engine.errors import LLMNotConfiguredError
+from engine.notes import NoteResult, generate_note
 from engine.vendor.exceptions.task import check_cancel
 from engine.vendor.utils.json_store import write_text_atomic
 

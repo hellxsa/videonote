@@ -53,7 +53,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from engine.config import JobConfig
-from engine.errors import EngineError
+from engine.errors import (
+    EngineError,
+    LLMEmptyContentError,
+    LLMNotConfiguredError,
+    NoteError,
+)
 from engine.frames import _filename_seconds
 from engine.vendor.exceptions.task import check_cancel
 from engine.vendor.gpt.provider.OpenAI_compatible_provider import (
@@ -71,32 +76,6 @@ logger = logging.getLogger(__name__)
 # 524288, so prompt+output headroom is not a concern.
 DEFAULT_MAX_TOKENS = 8192
 RETRY_MAX_TOKENS = 16384
-
-
-class NoteError(EngineError):
-    """Base class for note-stage failures with stable codes."""
-
-    code = "note_error"
-
-
-class LLMNotConfiguredError(NoteError):
-    """JobConfig.llm is None (VNS_LLM_BASE_URL / VNS_LLM_API_KEY missing).
-
-    Stable code: ``llm_not_configured`` — a configuration failure the runner
-    records on the job, not a crash.
-    """
-
-    code = "llm_not_configured"
-
-
-class LLMEmptyContentError(NoteError):
-    """The model returned null/empty content twice (budget exhausted by
-    reasoning), even after the larger-budget retry.
-
-    Stable code: ``llm_empty_content``. Never raised for a real answer.
-    """
-
-    code = "llm_empty_content"
 
 
 @dataclass(frozen=True)

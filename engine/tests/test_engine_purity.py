@@ -52,6 +52,7 @@ import engine.errors
 import engine.download
 import engine.transcribe
 import engine.frames
+import engine.notes
 import engine.vendor
 import engine.vendor.downloaders.base
 import engine.vendor.downloaders.common

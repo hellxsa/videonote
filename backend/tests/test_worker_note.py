@@ -27,12 +27,10 @@ from backend.workers.config import build_job_config
 from backend.workers.note import NOTE_MD_MIME, NOTE_MD_NAME, stage_note
 from engine import notes as notes_mod
 from engine.config import JobConfig, LLMConfig
-from engine.errors import EngineError
+from engine.errors import EngineError, LLMEmptyContentError, LLMNotConfiguredError
 from engine.notes import (
     DEFAULT_MAX_TOKENS,
     RETRY_MAX_TOKENS,
-    LLMEmptyContentError,
-    LLMNotConfiguredError,
     NoteResult,
     generate_note,
 )
