@@ -5,6 +5,12 @@ import os
 
 os.environ["VNS_DATABASE_URL"] = "sqlite://"
 os.environ["VNS_REDIS_URL"] = "redis://localhost:6379/0"
+# Hermetic LLM settings: the repo .env may carry a real gateway. Env vars
+# outrank the .env file in pydantic-settings, so tests never depend on (or
+# reach the network through) the operator's real LLM configuration.
+os.environ["VNS_LLM_BASE_URL"] = ""
+os.environ["VNS_LLM_API_KEY"] = ""
+os.environ["VNS_LLM_MODEL"] = ""
 
 import pytest
 from fastapi.testclient import TestClient
