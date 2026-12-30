@@ -8,6 +8,12 @@ whose worker died mid-stage goes stale and gets reclaimed, while a job a
 live worker is working on never does. Re-enqueue duplicates are harmless —
 process_job is idempotent (terminal statuses no-op; a re-runnable stage
 skips work whose output already exists).
+
+In-flight guard (integration fix 2026-12-30): a backlog longer than one sweep
+interval would otherwise accumulate a duplicate enqueue per cycle. On a single
+worker duplicates drain as fast no-ops, but on a multi-worker pool two workers
+could claim the same job and run the same stage concurrently. Before enqueuing,
+the sweeper now skips jobs that already have a pending or started RQ entry.
 """
 from __future__ import annotations
 
@@ -15,6 +21,8 @@ import logging
 import time
 from datetime import UTC, datetime, timedelta
 
+from rq.job import Job as RQJob
+from rq.registry import StartedJobRegistry
 from sqlalchemy import select
 
 from backend.app import db as db_mod
@@ -26,6 +34,9 @@ logger = logging.getLogger(__name__)
 # WP-3 kickoff constants: stale threshold 5 min, sweep interval 60s.
 STALE_AFTER_S = 300
 SWEEP_INTERVAL_S = 60
+
+# The only RQ task the sweeper enqueues; used to filter registry entries.
+PROCESS_JOB_FUNC = "backend.workers.tasks.process_job"
 
 # Statuses that mean "queued or work in flight". Everything else is terminal
 # (DONE/FAILED/CANCELLED) and the sweeper must leave it alone.
@@ -54,16 +65,56 @@ def sweep_stale_jobs() -> list[str]:
             ).all()
         )
     requeued: list[str] = []
+    skipped = 0
+    try:
+        in_flight = _in_flight_job_ids()
+    except Exception:
+        # Registry inspection failed (e.g. Redis blip): fall back to the
+        # pre-fix behavior. A duplicate enqueue is harmless on one worker;
+        # stalled crash recovery is worse.
+        logger.warning(
+            "sweeper: in-flight check failed; enqueueing all stale jobs", exc_info=True
+        )
+        in_flight = set()
     for job_id in stale_ids:
+        if job_id in in_flight:
+            skipped += 1
+            continue
         try:
             queue_mod.enqueue("process_job", job_id)
             requeued.append(job_id)
         except Exception:
             # Redis down: log and move on; the next sweep retries.
             logger.exception("sweeper: failed to re-enqueue stale job %s", job_id)
+    if skipped:
+        logger.info("sweeper: skipped %d job(s) already queued or running", skipped)
     if requeued:
         logger.info("sweeper: re-enqueued %d stale job(s): %s", len(requeued), requeued)
     return requeued
+
+
+def _in_flight_job_ids() -> set[str]:
+    """Job ids that already have a pending or started RQ process_job entry.
+
+    Failed/abandoned registry entries are deliberately NOT counted: a job
+    whose worker died is exactly what the sweeper must reclaim.
+    """
+    rq_queue = queue_mod.get_queue()
+    connection = rq_queue.connection
+    registry = StartedJobRegistry(queue_mod.QUEUE_NAME, connection=connection)
+    candidates = set(rq_queue.get_job_ids()) | set(registry.get_job_ids())
+    in_flight: set[str] = set()
+    for rq_job_id in candidates:
+        try:
+            rq_job = RQJob.fetch(rq_job_id, connection=connection)
+        except Exception:
+            continue  # expired or lost entry: not in flight
+        if rq_job.func_name != PROCESS_JOB_FUNC or not rq_job.args:
+            continue
+        first_arg = rq_job.args[0]
+        if isinstance(first_arg, str):
+            in_flight.add(first_arg)
+    return in_flight
 
 
 def main() -> None:
