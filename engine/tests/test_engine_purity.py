@@ -53,6 +53,13 @@ import engine.download
 import engine.transcribe
 import engine.frames
 import engine.notes
+import engine.llm_base
+import engine.slides
+import engine.pptx_render
+import engine.themes
+import engine.themes.base
+import engine.themes.clean_dark
+import engine.themes.paper_light
 import engine.vendor
 import engine.vendor.downloaders.base
 import engine.vendor.downloaders.common
