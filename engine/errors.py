@@ -60,3 +60,26 @@ class LLMEmptyContentError(NoteError):
     """
 
     code = "llm_empty_content"
+
+
+class NoteMissingError(NoteError):
+    """The ppt stage needs ``gen/note.md`` but it is missing or empty.
+
+    Stable code: ``note_missing``. The ppt stage plans slides FROM the
+    structured note — it never silently re-summarizes the transcript, so a
+    missing note is a recorded job failure (the note stage owns the note).
+    """
+
+    code = "note_missing"
+
+
+class SlidesInvalidError(EngineError):
+    """The model's slides.json failed validation twice (initial output plus
+    one retry that fed the specific validation errors back).
+
+    Stable code: ``slides_invalid``. Validation covers the layout whitelist,
+    title/bullet length caps, the theme whitelist and image refs against the
+    available-frames list (plan section 5 contract).
+    """
+
+    code = "slides_invalid"

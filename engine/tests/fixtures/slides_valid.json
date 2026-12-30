@@ -1,0 +1,41 @@
+{
+  "title": "测试视频：谓词逻辑入门",
+  "theme": "clean-dark",
+  "slides": [
+    {
+      "layout": "title",
+      "title": "测试视频：谓词逻辑入门"
+    },
+    {
+      "layout": "section",
+      "title": "为什么需要谓词逻辑",
+      "time_ref": 25
+    },
+    {
+      "layout": "bullets",
+      "title": "命题逻辑的局限",
+      "bullets": ["整句话被当成一个字母", "谓词逻辑能看到句子内部结构"],
+      "notes": "开场玩笑引入。",
+      "time_ref": 30
+    },
+    {
+      "layout": "image-right",
+      "title": "黑板示例",
+      "bullets": ["大写字母表示谓词", "小写字母表示个体"],
+      "image": "frames/frame_00_06.jpg",
+      "time_ref": 110
+    },
+    {
+      "layout": "image-full",
+      "title": "全称量词",
+      "image": "frames/frame_00_12.jpg",
+      "time_ref": 280
+    },
+    {
+      "layout": "quote",
+      "title": "题眼",
+      "bullets": ["紧凑、精确、没有废话"],
+      "time_ref": 245
+    }
+  ]
+}
