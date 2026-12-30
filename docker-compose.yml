@@ -31,6 +31,12 @@ services:
     build: .
     # Shared tag: backend and worker build one image, not two.
     image: videonote-site:local
+    # LLM gateway + any other VNS_* secrets live in the gitignored .env at the
+    # repo root. required:false keeps the stack startable without one (the
+    # note stage then fails cleanly with llm_not_configured).
+    env_file:
+      - path: .env
+        required: false
     environment:
       VNS_DATABASE_URL: postgresql+psycopg://videonote:videonote@postgres:5432/videonote
       VNS_REDIS_URL: redis://redis:6379/0
@@ -54,6 +60,9 @@ services:
   worker:
     build: .
     image: videonote-site:local
+    env_file:
+      - path: .env
+        required: false
     # Queue name contract: backend/app/queue.py QUEUE_NAME = "videonote".
     # rq does not read VNS_* env vars, so the redis URL is passed explicitly.
     # WP-3: the orphan sweeper (crash recovery, backend/workers/sweeper.py)
