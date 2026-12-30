@@ -22,6 +22,11 @@ Design (WP-3 kickoff, docs/CONTRACTS.md state machine):
   (e.g. ``platform_unsupported``); anything else gets ``worker_error``.
   ``TaskCancelledError`` is quiet — the API owns the CANCELLED status.
 - Terminal statuses (DONE/FAILED/CANCELLED) and unknown ids are no-ops.
+- FINAL-STAGE COMPLETION (WP-6): when the LAST stage in STAGES finishes
+  successfully, the job flips to DONE (a legal edge per the state machine;
+  the sweeper then stops cycling it). The rule is generic — appending the
+  WP-7 ppt stage simply moves it to GENERATING_PPT -> DONE. A final stage
+  whose to_status has no legal DONE edge leaves the status alone.
 """
 from __future__ import annotations
 
@@ -37,6 +42,7 @@ from backend.app.models import Job, JobStatus, TransitionError
 from backend.workers.config import build_job_config
 from backend.workers.download import stage_download
 from backend.workers.frames import stage_frames
+from backend.workers.note import stage_note
 from backend.workers.transcribe import stage_transcribe
 from engine.config import JobConfig
 from engine.vendor.exceptions.task import TaskCancelledError
@@ -86,6 +92,12 @@ STAGES: tuple[Stage, ...] = (
         from_status=JobStatus.TRANSCRIBING,
         to_status=JobStatus.ANALYZING_FRAMES,
         fn=stage_frames,
+    ),
+    Stage(
+        name="note",
+        from_status=JobStatus.ANALYZING_FRAMES,
+        to_status=JobStatus.GENERATING_NOTE,
+        fn=stage_note,
     ),
 )
 
@@ -209,6 +221,42 @@ def _cancel_watcher(
     logger.debug("cancel watcher stopped for job %s", job_id)
 
 
+def _complete_final_stage(job_id: str, stage: Stage) -> None:
+    """Generic final-stage rule (WP-6): the last stage finished -> DONE.
+
+    Called after ``stage.fn`` returns normally (this includes the idempotent
+    skip path, so a job parked at a stage's to_status by a pre-rule run
+    self-heals to DONE on its next re-run). Appending a later stage (WP-7's
+    ppt) moves the rule to that stage automatically. If the state machine
+    has no legal edge to DONE from the stage's to_status, the status is left
+    alone (the machine wins; the job parks as before).
+    """
+    if not STAGES or stage is not STAGES[-1]:
+        return
+    with db_mod.SessionLocal() as session:
+        job = session.get(Job, job_id)
+        if job is None or job.status in TERMINAL_STATUSES:
+            return
+        try:
+            job.set_status(JobStatus.DONE)
+        except TransitionError:
+            logger.info(
+                "process_job: job %s finished final stage '%s' but %s -> DONE is "
+                "not a legal edge; parking at %s",
+                job_id,
+                stage.name,
+                job.status.value,
+                job.status.value,
+            )
+            return
+        session.commit()
+        logger.info(
+            "process_job: job %s reached DONE after final stage '%s'",
+            job_id,
+            stage.name,
+        )
+
+
 def process_job(job_id: str) -> None:
     """RQ entry point (queued as backend.workers.tasks.process_job).
 
@@ -233,6 +281,7 @@ def process_job(job_id: str) -> None:
         cfg = build_job_config(settings.data_dir / "jobs" / job_id)
         cfg.job_dir.mkdir(parents=True, exist_ok=True)
         stage.fn(job_id, cfg, cancel_event)
+        _complete_final_stage(job_id, stage)
         logger.info("process_job: job %s finished stage '%s'", job_id, stage.name)
     except TaskCancelledError:
         # The API owns CANCELLED; the stage stopped cooperatively. Quiet.

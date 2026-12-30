@@ -227,6 +227,7 @@ def test_stage_order_is_download_transcribe_frames():
         ("download", JobStatus.PENDING, JobStatus.DOWNLOADING),
         ("transcribe", JobStatus.DOWNLOADING, JobStatus.TRANSCRIBING),
         ("frames", JobStatus.TRANSCRIBING, JobStatus.ANALYZING_FRAMES),
+        ("note", JobStatus.ANALYZING_FRAMES, JobStatus.GENERATING_NOTE),
     ]
 
 
@@ -257,10 +258,39 @@ def test_resume_at_analyzing_frames_reruns_frames_without_flip(
     make_job, monkeypatch, data_dir
 ):
     from backend.workers import runner
+    from backend.workers.download import stage_download
+    from backend.workers.transcribe import stage_transcribe
 
     # Crash mid-frames: the job sits at ANALYZING_FRAMES (frames flipped the
     # status at stage start). The sweeper re-enqueues; frames re-runs WITHOUT
     # an illegal ANALYZING_FRAMES -> ANALYZING_FRAMES flip.
+    #
+    # WP-6 note: with the note stage in STAGES, a job at ANALYZING_FRAMES
+    # matches the note stage FRESH (fresh starts win over resumes), and the
+    # note stage's frames-crash handoff covers the missing-done-marker case
+    # (see test_worker_note.py). Pin the list to the frames era to keep this
+    # frames resume regression.
+    monkeypatch.setattr(
+        runner,
+        "STAGES",
+        (
+            runner.Stage(
+                "download", JobStatus.PENDING, JobStatus.DOWNLOADING, stage_download
+            ),
+            runner.Stage(
+                "transcribe",
+                JobStatus.DOWNLOADING,
+                JobStatus.TRANSCRIBING,
+                stage_transcribe,
+            ),
+            runner.Stage(
+                "frames",
+                JobStatus.TRANSCRIBING,
+                JobStatus.ANALYZING_FRAMES,
+                frames_mod.stage_frames,
+            ),
+        ),
+    )
     job_id = make_job(status=JobStatus.ANALYZING_FRAMES)
     _write_raw_media(job_id, data_dir)
     seen: list[str] = []
