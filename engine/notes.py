@@ -23,6 +23,10 @@ What this facade adds on top (subclass + post-processing, no vendor edits):
   ``message.content`` is null (``finish_reason=length``). Null/empty content
   is a RETRYABLE failure: retry once with a larger budget, then fail with
   the stable code ``llm_empty_content``. Empty content is never success.
+  This plumbing (plus usage accumulation) was extracted into the shared
+  :mod:`engine.llm_base` choke point in WP-7 — the slides facade uses the
+  same machinery; ``DEFAULT_MAX_TOKENS``/``RETRY_MAX_TOKENS`` are re-exported
+  here for continuity.
 - Checkpoints disabled (``checkpoint_dir=None``): the stage's own
   ``gen/note.md`` marker is the single resume mechanism — no second source
   of truth for progress.
@@ -55,10 +59,14 @@ from pathlib import Path
 from engine.config import JobConfig
 from engine.errors import (
     EngineError,
-    LLMEmptyContentError,
     LLMNotConfiguredError,
 )
 from engine.frames import _filename_seconds
+from engine.llm_base import (
+    DEFAULT_MAX_TOKENS,
+    RETRY_MAX_TOKENS,
+    GatewayChokePoint,
+)
 from engine.vendor.exceptions.task import check_cancel
 from engine.vendor.gpt.provider.OpenAI_compatible_provider import (
     OpenAICompatibleProvider,
@@ -67,15 +75,6 @@ from engine.vendor.gpt.universal_gpt import UniversalGPT
 from engine.vendor.models.gpt_model import GPTSource
 
 logger = logging.getLogger(__name__)
-
-# Completion-token budgets for the reasoning model. The gateway model thinks
-# in reasoning_content before writing; a small budget gets exhausted by
-# reasoning and yields null content (finish_reason=length). First attempt is
-# generous; the single retry doubles it. n_ctx on the operator gateway is
-# 524288, so prompt+output headroom is not a concern.
-DEFAULT_MAX_TOKENS = 8192
-RETRY_MAX_TOKENS = 16384
-
 
 @dataclass(frozen=True)
 class NoteResult:
@@ -290,19 +289,20 @@ def _load_segments(transcript_path: Path) -> list[dict]:
     return segments
 
 
-class _NoteGPT(UniversalGPT):
+class _NoteGPT(GatewayChokePoint, UniversalGPT):
     """UniversalGPT specialised for the structured-note contract.
 
-    Overrides are deliberately narrow — chunking, merge loop, outline
-    injection, retry/backoff and boundary cancellation all stay vendored:
+    The gateway-call plumbing (explicit max_tokens budget, null-content
+    retry-once-with-larger-budget, usage accumulation) is the shared
+    :class:`~engine.llm_base.GatewayChokePoint` mixin (WP-7 extraction);
+    the slides facade uses the same mixin. Everything else stays vendored —
+    chunking, merge loop, outline injection, transient retry/backoff and
+    boundary cancellation:
 
     - ``create_messages`` / ``_build_merge_messages``: the site prompt pair.
-    - ``_do_create``: adds the explicit ``max_tokens`` budget (the vendored
-      call sends none, leaving reasoning models to exhaust the server
-      default) while keeping the temperature-unsupported fallback.
-    - ``_chat_completion_create``: the single choke point for every LLM
-      call (chunk AND merge). Adds the null-content retry-once-with-larger-
-      budget rule and accumulates gateway usage.
+    - ``_do_create`` / ``_chat_completion_create`` / ``_create_nonempty`` /
+      ``_call_and_record``: inherited from the choke-point mixin — the single
+      choke point for every LLM call (chunk AND merge).
     - checkpoint_dir is forced to None: ``gen/note.md`` is the resume marker.
     """
 
@@ -319,16 +319,7 @@ class _NoteGPT(UniversalGPT):
         kwargs.pop("checkpoint_dir", None)  # forced off by this facade
         super().__init__(client, model, checkpoint_dir=None, **kwargs)
         self._frame_block = frame_block
-        self._max_tokens = max_tokens
-        self._retry_max_tokens = retry_max_tokens
-        self._budget = max_tokens
-        # Usage accumulation across every call (chunk + merge + retries).
-        self.usage_reported = False
-        self.llm_calls = 0
-        self.prompt_tokens = 0
-        self.completion_tokens = 0
-        self.reasoning_tokens = 0
-        self.total_tokens = 0
+        self._init_gateway(max_tokens=max_tokens, retry_max_tokens=retry_max_tokens)
 
     def create_messages(self, segments, **kwargs):
         title = kwargs.get("title") or ""
@@ -355,112 +346,6 @@ class _NoteGPT(UniversalGPT):
     def _build_merge_messages(self, partials: list) -> list:
         merge_text = _MERGE_PROMPT + "\n\n" + "\n\n---\n\n".join(partials)
         return [{"role": "user", "content": merge_text}]
-
-    def _do_create(self, messages: list):
-        """Vendored temperature-fallback, plus the explicit max_tokens budget."""
-        try:
-            return self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=self.temperature,
-                max_tokens=self._budget,
-            )
-        except Exception as exc:
-            if self._is_temperature_unsupported_error(exc):
-                logger.warning(
-                    "模型 %s 不支持自定义 temperature，改用默认值重试", self.model
-                )
-                return self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    max_tokens=self._budget,
-                )
-            raise
-
-    def _chat_completion_create(self, messages: list):
-        """Vendored transient-retry loop, wrapping the empty-content rule."""
-        for attempt in range(self._max_retry_attempts):
-            try:
-                return self._create_nonempty(messages)
-            except Exception as exc:
-                if (
-                    attempt == self._max_retry_attempts - 1
-                    or not self._is_retryable_error(exc)
-                ):
-                    raise
-                sleep_seconds = self._retry_base_backoff * (2**attempt)
-                time.sleep(sleep_seconds)
-
-    def _create_nonempty(self, messages: list):
-        """One logical completion: budget attempt, then ONE larger retry.
-
-        Null/empty content (reasoning exhausted ``max_tokens``,
-        finish_reason=length) is a retryable failure — retry once with the
-        larger budget, then fail with ``llm_empty_content``. Never returns an
-        empty-content response.
-        """
-        self._budget = self._max_tokens
-        response = self._call_and_record(messages)
-        if self._content_or_none(response):
-            return response
-        logger.warning(
-            "模型 content 为空（finish_reason=%s；推理可能耗尽了 max_tokens=%d "
-            "预算），以更大预算 %d 重试一次",
-            self._finish_reason(response),
-            self._max_tokens,
-            self._retry_max_tokens,
-        )
-        self._budget = self._retry_max_tokens
-        response = self._call_and_record(messages)
-        if self._content_or_none(response):
-            return response
-        raise LLMEmptyContentError(
-            f"模型连续返回空 content（finish_reason="
-            f"{self._finish_reason(response)}；预算 {self._max_tokens}->"
-            f"{self._retry_max_tokens} 均被推理耗尽）"
-        )
-
-    def _call_and_record(self, messages: list):
-        response = self._do_create(messages)
-        self.llm_calls += 1
-        usage = getattr(response, "usage", None)
-        if usage is None:
-            return response
-        self.usage_reported = True
-        self.prompt_tokens += getattr(usage, "prompt_tokens", None) or 0
-        self.completion_tokens += getattr(usage, "completion_tokens", None) or 0
-        self.total_tokens += getattr(usage, "total_tokens", None) or 0
-        details = getattr(usage, "completion_tokens_details", None)
-        reasoning = (
-            getattr(details, "reasoning_tokens", None) if details is not None else None
-        )
-        if reasoning:
-            self.reasoning_tokens += reasoning
-        return response
-
-    @staticmethod
-    def _content_or_none(response) -> str | None:
-        """Stripped first-choice content, or None when absent/empty.
-
-        A response with no choices at all also counts as "no usable content"
-        here: the larger-budget retry is cheap insurance, and the terminal
-        error names finish_reason instead of crashing on IndexError.
-        """
-        choices = getattr(response, "choices", None)
-        if not choices:
-            return None
-        message = getattr(choices[0], "message", None)
-        content = getattr(message, "content", None) if message is not None else None
-        if isinstance(content, str) and content.strip():
-            return content.strip()
-        return None
-
-    @staticmethod
-    def _finish_reason(response) -> str:
-        choices = getattr(response, "choices", None)
-        if not choices:
-            return "?"
-        return str(getattr(choices[0], "finish_reason", "?"))
 
 
 def generate_note(
