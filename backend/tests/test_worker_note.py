@@ -640,6 +640,44 @@ def test_null_content_retry_then_fail_is_stable(tmp_path, monkeypatch):
     assert len(client.chat.completions.calls) == 2  # exactly one retry
 
 
+def test_long_transcript_chunks_and_merges(tmp_path, monkeypatch):
+    # Two oversized segments force two chunks; the vendored merge loop then
+    # combines the partials. Exercises the facade's merge-prompt override
+    # (the live corpus transcripts all fit one chunk) and the outline
+    # injection for chunk 2.
+    transcript = _write_transcript(
+        "merge",
+        tmp_path,
+        segments=[
+            {"start": 0.0, "end": 60.0, "text": "字" * 9000},
+            {"start": 60.0, "end": 120.0, "text": "词" * 9000},
+        ],
+    )
+    chunk1 = _FakeResponse("# 章节一\n## 简介\n第一段内容")
+    chunk2 = _FakeResponse("## 简介续\n第二段内容")
+    merged = _FakeResponse("# 合并后的笔记\n## 简介\n完整内容")
+    client = _stub_provider(
+        monkeypatch, FakeOpenAIClient([chunk1, chunk2, merged])
+    )
+
+    result = generate_note(
+        _llm_cfg(tmp_path), transcript, None, threading.Event()
+    )
+
+    calls = client.chat.completions.calls
+    assert len(calls) == 3  # two chunk calls + one merge call
+    # Chunk calls carry the structured-note prompt; chunk 2 gets the outline
+    # of chunk 1's headings injected (vendored outline semantics).
+    assert "【输出结构】" in calls[0]["messages"][0]["content"]
+    assert "已生成的章节大纲" in calls[1]["messages"][0]["content"]
+    # The merge call carries the facade's merge prompt (not the vendored one).
+    assert calls[2]["messages"][0]["content"].startswith(notes_mod._MERGE_PROMPT)
+    # Final markdown is the merged answer (+ the guaranteed timeline section).
+    assert result.markdown.startswith("# 合并后的笔记")
+    assert "## 关键帧时间线" in result.markdown
+    assert result.llm_calls == 3
+
+
 def test_response_without_choices_is_not_success(tmp_path, monkeypatch):
     # A response with no choices at all is also "no usable content".
     transcript = _write_transcript("nochoices", tmp_path)
