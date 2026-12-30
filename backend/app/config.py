@@ -40,5 +40,15 @@ class Settings(BaseSettings):
     # Secret: repr=False keeps it out of repr()/tracebacks; never log it.
     groq_api_key: str = Field(default="", repr=False)
 
+    # LLM gateway for the notes stage (WP-6): OpenAI-compatible endpoint.
+    # Values flow into engine JobConfig.llm via build_job_config; base_url and
+    # api_key both empty -> JobConfig.llm is None and the note stage fails
+    # with the stable code llm_not_configured (not a crash).
+    llm_base_url: str = ""
+    # Secret: repr=False keeps it out of repr()/tracebacks; never log it,
+    # never return it in an API response (docs/CONTRACTS.md engine rule 4).
+    llm_api_key: str = Field(default="", repr=False)
+    llm_model: str = ""
+
 
 settings = Settings()
