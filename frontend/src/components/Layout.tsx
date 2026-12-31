@@ -58,6 +58,12 @@ export function Layout() {
                 {health === "ok" ? "服务正常" : health === "down" ? "服务不可用" : "连接中"}
               </span>
             </span>
+            <Link
+              to="/settings"
+              className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 transition hover:border-slate-500 hover:text-white"
+            >
+              设置
+            </Link>
             {email && <span className="hidden max-w-40 truncate text-slate-400 sm:inline">{email}</span>}
             <button
               type="button"

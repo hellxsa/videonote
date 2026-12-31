@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
-from backend.app import auth, costs, jobs, limits, sse
+from backend.app import auth, costs, jobs, limits, llm_config, sse
 
 
 def create_app() -> FastAPI:
@@ -27,6 +27,9 @@ def create_app() -> FastAPI:
     # WP-9: internal cost-stats surface (JSON only; disabled unless
     # VNS_ADMIN_TOKEN is set — then 404 otherwise).
     app.include_router(costs.router)
+    # UI-editable LLM gateway settings (JWT-gated; overrides the env
+    # fallback in build_job_config).
+    app.include_router(llm_config.router)
     return app
 
 

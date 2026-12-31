@@ -7,6 +7,7 @@ import { ToastProvider } from "./components/Toast";
 import { HomePage } from "./pages/HomePage";
 import { JobPage } from "./pages/JobPage";
 import { LoginPage } from "./pages/LoginPage";
+import { SettingsPage } from "./pages/SettingsPage";
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { token } = useAuth();
@@ -31,6 +32,7 @@ export default function App() {
         >
           <Route path="/" element={<HomePage />} />
           <Route path="/jobs/:jobId" element={<JobPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

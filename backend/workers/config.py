@@ -16,10 +16,13 @@ LLM key is a secret: JobConfig.llm.api_key carries repr=False, never logged.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import cast
 
+from backend.app import db as db_mod
 from backend.app.config import settings
+from backend.app.models import LlmGatewayConfig
 from engine.config import (
     GroqConfig,
     JobConfig,
@@ -27,6 +30,32 @@ from engine.config import (
     TranscriberKind,
     WhisperDevice,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _db_llm_config() -> LLMConfig | None:
+    """The UI-configured gateway (singleton row), when complete.
+
+    2026-12-31: settings edited from the UI override the env fallback.
+    Resolution happens per job (build_job_config runs per task), so a UI
+    change takes effect on the next job without any restart. Any DB
+    problem falls back to env — config reading must never break job runs.
+    """
+    try:
+        with db_mod.SessionLocal() as s:
+            row = s.get(LlmGatewayConfig, 1)
+        if row is None or not (row.base_url and row.api_key and row.model):
+            return None
+        return LLMConfig(
+            base_url=row.base_url, api_key=row.api_key, model=row.model
+        )
+    except Exception:
+        logger.warning(
+            "llm gateway: DB config unreadable; falling back to env",
+            exc_info=True,
+        )
+        return None
 
 
 def build_job_config(job_dir: Path) -> JobConfig:
@@ -36,15 +65,14 @@ def build_job_config(job_dir: Path) -> JobConfig:
         if settings.groq_api_key
         else None
     )
-    llm = (
-        LLMConfig(
+    # LLM gateway: UI-configured (DB) first, env fallback second.
+    llm = _db_llm_config()
+    if llm is None and settings.llm_base_url and settings.llm_api_key:
+        llm = LLMConfig(
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key,
             model=settings.llm_model,
         )
-        if settings.llm_base_url and settings.llm_api_key
-        else None
-    )
     return JobConfig(
         job_dir=Path(job_dir),
         model_dir=settings.data_dir / "models",

@@ -171,3 +171,25 @@ class Artifact(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     job: Mapped[Job] = relationship(back_populates="artifacts")
+
+
+class LlmGatewayConfig(Base):
+    """Singleton row (id=1): the LLM gateway settings editable from the UI.
+
+    Overrides the env fallback (VNS_LLM_BASE_URL/API_KEY/MODEL) when complete
+    (base_url AND api_key AND model all set); build_job_config resolves
+    DB-first, env-second. The api_key is stored in plaintext for the MVP and
+    is never returned in full by the API (masked view); encryption at rest is
+    post-MVP hardening. Any logged-in user may edit (local-network MVP
+    tradeoff, see docs/STATUS.md); the admin-token gate is the follow-up.
+    """
+
+    __tablename__ = "llm_gateway_config"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    base_url: Mapped[str] = mapped_column(String(512), default="")
+    api_key: Mapped[str] = mapped_column(String(256), default="")
+    model: Mapped[str] = mapped_column(String(256), default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
