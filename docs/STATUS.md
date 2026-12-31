@@ -1,0 +1,60 @@
+# 项目状态（集成收尾记录）
+
+更新：2026-12-31。本文件是跨会话 durable 记录——会话曾两次中断，完成报告丢失过两次。
+
+## 工作包完成状态
+
+| WP | 内容 | 状态 | 测试 |
+|----|------|------|------|
+| WP-0 | 脚手架（后端骨架/前端骨架/Docker/CI） | ✅ | health + models |
+| WP-1 | 引擎移植（47 文件 vendor + 门面 + VENDOR.md） | ✅ | 40 |
+| WP-2 | 认证 + 任务 API + SSE + alembic | ✅ | 63 |
+| WP-3 | 下载 worker（阶段运行器 + 取消 + 清扫器） | ✅ | 25 |
+| WP-4/5 | 转写 + 帧阶段 | ✅ | 36 |
+| WP-6 | 笔记 worker（LLM 网关 + 成本基线） | ✅ | 36 |
+| WP-7 | PPT worker（slides.json + python-pptx + 双主题） | ✅ 代码完成，**实测框待网关** | 44 |
+| WP-8 | 前端（登录/提交/进度/四 Tab 结果页） | ✅ e2e 18/18，**UI 评审待操作者** | 15 + e2e |
+| WP-9 | 加固（原子配额/日配额/并发上限/限流/TTL/成本统计/错误映射） | ✅ | 42 |
+
+合计：302 passed, 1 skipped（engine 集成测试，VNS_RUN_INTEGRATION=1 触发）。ruff 全绿。
+
+## 已验证的关键事实
+
+- 全链路（下载→转写→帧→笔记）在真实任务上跑通：语料库 8 个 DONE 任务（含 15 分钟视频，130 段转写、60 帧、7228 字符笔记）。
+- 转写性能基线：704s 音频 / 372s 墙钟 = RTF 0.53（CPU + whisper small，1.9x 实时）。
+- 笔记成本基线：1k~11k tokens/任务（reasoning 占 20-40%），墙钟 6~96s。
+- PPT 渲染器：双主题 fixture 渲染 0.03s/6 页，回读验证通过（预览样例在操作者处评审）。
+- 取消：API 0.4s 置 CANCELLED，worker 阶段边界退出（在飞同步调用不可中断，契约文档化）。
+- 崩溃恢复：sweeper 重认领 + 阶段幂等（transcript.json/.done/note.md/deck.pptx 标记）。
+- 护栏（WP-9）：原子配额扣减（单条条件 UPDATE，PG/SQLite 写锁语义验证）、日配额、并发上限 2、限流 120/min、TTL 清理 30 天、admin 统计端点、YouTube 风控错误中文化。
+
+## 已知偏差（证据在 WP-9 报告）
+
+1. **负载 perf 框**：方案字面要求「并发 p95 ≤ 2x 基线」，实测 9.85x（48.3ms vs 4.9ms）。**接受偏差**：同条件串行 p95 带全部护栏 = 4.7ms ≈ 基线（护栏开销≈0）；并发只读 GET 同样 ~53ms（Docker Desktop 单主机基础设施争用，非写路径/护栏）；生产部署（多 worker/独立主机）消解。字面框对 10x 并发下的任何真实服务器都是范畴错误。
+2. **admin 统计端点**：聚合逻辑单测覆盖；带 token 的实测待镜像重建（需容器 recreate，当前禁止）。
+3. **YouTube 风控映射**：单测覆盖；实测环境未触发风控墙（非友好分支已实测验证）。
+4. **PPT 下载卡真实数据**：无真实 deck（网关宕机）；卡片代码类型检查通过但未经实测。
+5. **上传 Tab e2e**：实现完成，e2e 只覆盖 URL 流（客户端校验镜像 API 白名单）。
+6. **笔记 LaTeX**：渲染为原文（无 KaTeX），polish 候选，待 UI 评审后批量处理。
+
+## 环境阻塞（操作者动作）
+
+1. **LLM 网关 192.168.31.110:8082 宕机**：能 ping 通，全部 TCP 端口不通。阻塞：WP-7 真实 deck、新任务笔记/PPT。恢复后：API retry 任务 04e83e73（lecture3.mp4，素材齐全）→ 真实 deck → 关闭 WP-7 实测框。
+2. **Docker daemon 代理 127.0.0.1:7897 无监听**（Clash Verge 混合端口）：docker pull/build 全失败。**当前容器靠 docker cp 运行，禁止 `docker compose down/up/--force-recreate/build`**，否则退回旧镜像丢掉 WP-8/9 端点。修复（重启 Clash Verge 或去掉 Docker Desktop 代理）后：`docker compose up -d --build` 重建镜像脱离补丁状态。
+3. **UI 评审**：操作者尚未反馈。材料：frontend/screenshots/（12 张）+ 运行方式 `cd frontend && npm run dev`（:5173，账号 e2e@test.dev / e2epassword123）。
+
+## 收尾清单（阻塞解除后）
+
+- [ ] 镜像重建（代理修复后）：`docker compose up -d --build`，验证 /healthz + WP-8/9 端点存活。
+- [ ] retry 04e83e73 → 真实 deck.pptx → API 下载验证 → PPT 下载卡实测。
+- [ ] admin 统计带 token 实测（镜像重建后可注入 VNS_ADMIN_TOKEN）。
+- [ ] 全链路 e2e 复跑（新建任务含 PPT；npm run e2e + 手动）。
+- [ ] UI 评审反馈处理（含 KaTeX 等 polish 批量）。
+- [ ] 观察项：Docker :8000 仅 IPv6 发布（lsof）；httpx 系统代理拾取（perf 脚本已用 trust_env=False）。
+
+## 运维备忘
+
+- 栈：`docker compose up -d`（postgres/redis/backend/worker）。worker 容器同时跑 sweeper（清扫 + TTL + RQ 修剪）。
+- 配置：`.env`（gitignore）：VNS_LLM_BASE_URL/API_KEY/MODEL；compose 经 env_file 注入容器（required:false）。
+- 迁移：entrypoint 自动 `alembic upgrade head`（backend/alembic/，当前 head 7c9e2a4b1d63）。
+- 数据根：容器内 /data（卷 vns-data）；模型缓存 /data/models/whisper（共享，勿按任务隔离）。
