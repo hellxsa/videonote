@@ -22,7 +22,7 @@ import time
 from datetime import UTC, datetime, timedelta
 
 from rq.job import Job as RQJob
-from rq.registry import StartedJobRegistry
+from rq.registry import FailedJobRegistry, StartedJobRegistry
 from sqlalchemy import select
 
 from backend.app import cleanup as cleanup_mod
@@ -45,6 +45,13 @@ MAINTENANCE_GATE_S = SWEEP_INTERVAL_S * 60
 
 # The only RQ task the sweeper enqueues; used to filter registry entries.
 PROCESS_JOB_FUNC = "backend.workers.tasks.process_job"
+
+# WP-9 (WP-3 follow-up): RQ accumulates registry entries over long uptimes
+# (a started job whose worker died stays in StartedJobRegistry until
+# something reaps it; failed jobs pile up in FailedJobRegistry). Prune
+# entries whose last activity is older than 24h on the hourly maintenance
+# gate. Best-effort: registry failures are logged, never fatal.
+RQ_REGISTRY_MAX_AGE_S = 24 * 3600
 
 # Statuses that mean "queued or work in flight". Everything else is terminal
 # (DONE/FAILED/CANCELLED) and the sweeper must leave it alone.
@@ -138,7 +145,60 @@ def run_maintenance(*, dry_run: bool = False) -> dict:
     except Exception:
         logger.exception("sweeper: ttl cleanup failed")
         results["ttl"] = {"error": True}
+    try:
+        results["rq_registries"] = prune_rq_registries()
+    except Exception:
+        logger.exception("sweeper: RQ registry pruning failed")
+        results["rq_registries"] = {"error": True}
     return results
+
+
+def _registry_entries_older_than(connection, registry, cutoff: datetime) -> list[str]:
+    """RQ job ids in ``registry`` whose last activity predates ``cutoff``.
+
+    Age = ended_at when set (a finished/aborted job), else enqueued_at.
+    Entries that no longer fetch are already reaped by RQ: skip them.
+    """
+    stale: list[str] = []
+    for rq_job_id in registry.get_job_ids():
+        try:
+            rq_job = RQJob.fetch(rq_job_id, connection=connection)
+        except Exception:
+            continue  # expired or lost entry: nothing to prune
+        ts = rq_job.ended_at or rq_job.enqueued_at
+        if ts is not None and ts < cutoff:
+            stale.append(rq_job_id)
+    return stale
+
+
+def prune_rq_registries(*, max_age_s: int = RQ_REGISTRY_MAX_AGE_S) -> dict[str, int]:
+    """Prune Started/Failed registry entries older than max_age_s.
+
+    Returns {registry_name: pruned_count}. A registry that fails (Redis
+    blip, missing queue) is logged and reported as 0 — pruning is a
+    hygiene task and must never take the sweeper down with it.
+    """
+    connection = queue_mod.get_queue().connection
+    cutoff = datetime.now(UTC) - timedelta(seconds=max_age_s)
+    pruned: dict[str, int] = {}
+    for name, registry_cls in (
+        ("started", StartedJobRegistry),
+        ("failed", FailedJobRegistry),
+    ):
+        try:
+            registry = registry_cls(queue_mod.QUEUE_NAME, connection=connection)
+            stale = _registry_entries_older_than(connection, registry, cutoff)
+            for rq_job_id in stale:
+                registry.remove(rq_job_id)
+            pruned[name] = len(stale)
+            if stale:
+                logger.info(
+                    "sweeper: pruned %d stale %s registry entr(ies)", len(stale), name
+                )
+        except Exception:
+            logger.warning("sweeper: failed to prune %s registry", name, exc_info=True)
+            pruned[name] = 0
+    return pruned
 
 
 def main() -> None:

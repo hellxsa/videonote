@@ -148,3 +148,124 @@ def test_run_maintenance_swallows_cleanup_failure(worker_db, monkeypatch):
     monkeypatch.setattr(sweeper.cleanup_mod, "cleanup_expired_jobs", boom)
     result = sweeper.run_maintenance()  # must not raise
     assert result["ttl"] == {"error": True}
+
+
+# --- WP-9 RQ registry pruning ----------------------------------------------
+
+
+class _FakeRQJob:
+    def __init__(self, enqueued_at, ended_at=None):
+        self.enqueued_at = enqueued_at
+        self.ended_at = ended_at
+
+
+class _FakeRegistry:
+    def __init__(self, ids):
+        self._ids = ids
+        self.removed: list[str] = []
+
+    def get_job_ids(self):
+        return self._ids
+
+    def remove(self, job_id):
+        self.removed.append(job_id)
+
+
+def test_registry_age_filter_uses_ended_at_then_enqueued_at(monkeypatch):
+    """The isolated age-filter: ended_at wins when set; lost entries skip."""
+    now = datetime.now(UTC)
+    table = {
+        "old-started": _FakeRQJob(now - timedelta(hours=25)),
+        "new-started": _FakeRQJob(now - timedelta(minutes=5)),
+        # enqueued long ago but FINISHED recently: not stale (ended_at wins).
+        "recently-finished": _FakeRQJob(
+            now - timedelta(hours=30), ended_at=now - timedelta(hours=1)
+        ),
+        # enqueued AND finished >24h ago: stale.
+        "long-dead": _FakeRQJob(
+            now - timedelta(hours=30), ended_at=now - timedelta(hours=26)
+        ),
+        "lost": None,  # fetch raises: RQ already reaped it
+    }
+
+    def fake_fetch(rq_job_id, connection=None):
+        if table[rq_job_id] is None:
+            raise KeyError("expired")
+        return table[rq_job_id]
+
+    monkeypatch.setattr(sweeper.RQJob, "fetch", staticmethod(fake_fetch))
+
+    stale = sweeper._registry_entries_older_than(
+        None, _FakeRegistry(list(table)), now - timedelta(hours=24)
+    )
+    assert set(stale) == {"old-started", "long-dead"}
+
+
+def test_prune_rq_registries_removes_and_isolates_failures(monkeypatch):
+    """Wrapper: removes stale entries; one registry blowing up is not fatal."""
+    import types
+
+    now = datetime.now(UTC)
+    old_job = _FakeRQJob(now - timedelta(hours=25))
+
+    class _BrokenStarted:
+        """StartedJobRegistry stand-in that raises on inspection."""
+
+        def __init__(self, name, connection=None):
+            pass
+
+        def get_job_ids(self):
+            raise ConnectionError("redis down")
+
+    class _WorkingFailed(_FakeRegistry):
+        """FailedJobRegistry stand-in holding two stale entries."""
+
+        def __init__(self, name, connection=None):
+            super().__init__(["stale-1", "stale-2"])
+
+    monkeypatch.setattr(sweeper, "StartedJobRegistry", _BrokenStarted)
+    monkeypatch.setattr(sweeper, "FailedJobRegistry", _WorkingFailed)
+    monkeypatch.setattr(
+        sweeper.RQJob, "fetch", staticmethod(lambda jid, connection=None: old_job)
+    )
+    monkeypatch.setattr(
+        sweeper.queue_mod, "get_queue", lambda: types.SimpleNamespace(connection=object())
+    )
+
+    pruned = sweeper.prune_rq_registries()
+
+    # started blew up -> reported 0 (not fatal); failed pruned both entries.
+    assert pruned == {"started": 0, "failed": 2}
+
+
+def test_run_maintenance_includes_registry_pruning(worker_db, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(
+        sweeper.cleanup_mod,
+        "cleanup_expired_jobs",
+        lambda **kw: {"disabled": True},
+    )
+
+    def fake_prune(**kwargs):
+        calls.append("prune")
+        return {"started": 0, "failed": 0}
+
+    monkeypatch.setattr(sweeper, "prune_rq_registries", fake_prune)
+    result = sweeper.run_maintenance()
+
+    assert calls == ["prune"]
+    assert result["rq_registries"] == {"started": 0, "failed": 0}
+
+
+def test_run_maintenance_swallows_prune_failure(worker_db, monkeypatch):
+    monkeypatch.setattr(
+        sweeper.cleanup_mod, "cleanup_expired_jobs", lambda **kw: {"disabled": True}
+    )
+
+    def boom(**kwargs):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(sweeper, "prune_rq_registries", boom)
+    result = sweeper.run_maintenance()  # must not raise
+    assert result["rq_registries"] == {"error": True}
+    assert result["ttl"] == {"disabled": True}
