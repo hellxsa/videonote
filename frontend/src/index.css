@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@plugin "@tailwindcss/typography";
 
 /* Dark app shell: avoid a white flash before React paints, and keep native
    scrollbars/controls in the dark scheme. */

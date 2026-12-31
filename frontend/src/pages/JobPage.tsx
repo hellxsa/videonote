@@ -14,6 +14,7 @@ import { StatusBadge, platformLabel } from "../components/StatusBadge";
 import { Timeline } from "../components/Timeline";
 import { useToast } from "../components/Toast";
 import { formatDateTime, formatDuration, relativeTime } from "../utils/time";
+import { ResultsTabs } from "../results/ResultsTabs";
 
 export function JobPage() {
   const { jobId } = useParams<{ jobId: string }>();
@@ -207,6 +208,8 @@ export function JobPage() {
         )}
       </section>
 
+      {/* Results */}
+      {job.status === "done" && <ResultsTabs job={job} />}
     </div>
   );
 }
