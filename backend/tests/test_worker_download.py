@@ -71,9 +71,21 @@ def test_url_source_calls_fetch_url_and_updates_row(make_job, monkeypatch, data_
     assert "download complete" in job.status_message  # parked-job message
 
 
+def _stub_ffprobe_audio(monkeypatch, *, returncode: int = 0, stdout: str = ""):
+    """Fake subprocess.run for the ffprobe audio-stream sufficiency probe
+    (download-stage tests stay subprocess-free)."""
+    import subprocess as _sp
+
+    def fake_run(command, **kwargs):
+        return _sp.CompletedProcess(command, returncode, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(download_mod.subprocess, "run", fake_run)
+
+
 def test_existing_media_file_skips_fetch(make_job, monkeypatch, data_dir):
     job_id = make_job()
     _write_media(job_id, data_dir)
+    _stub_ffprobe_audio(monkeypatch, stdout="audio")  # probeable, has audio
 
     def boom(*args, **kwargs):
         raise AssertionError("fetch_url must be skipped when media already exists")
@@ -83,6 +95,70 @@ def test_existing_media_file_skips_fetch(make_job, monkeypatch, data_dir):
 
     job = _row(job_id)
     assert job.title is None  # skip path leaves the row untouched
+
+
+def test_video_only_media_without_sidecar_is_refetched(make_job, monkeypatch, data_dir):
+    """2026-12-31 regression: a video-only B站 download (the format-selector
+    bug — no audio stream) must NOT satisfy the skip check; a retry re-fetches
+    instead of failing at transcription with no_audio_stream forever."""
+    job_id = make_job()
+    source_ref = _row(job_id).source_ref
+    _write_media(job_id, data_dir, "BV1cg2SzkEmT.mp4")
+    _stub_ffprobe_audio(monkeypatch, returncode=0, stdout="")  # valid, no audio
+
+    calls: list[str] = []
+
+    def fake_fetch(url, cfg, cancel_event=None):
+        calls.append(url)
+        path = _write_media(job_id, data_dir, "BV1cg2SzkEmT.mp4")
+        return DownloadResult(
+            file_path=str(path), platform="bilibili", title="t", duration_s=1.0
+        )
+
+    monkeypatch.setattr(download_mod, "fetch_url", fake_fetch)
+    stage_download(job_id, _cfg(job_id, data_dir), threading.Event())
+
+    assert calls == [source_ref]
+
+
+def test_unprobeable_media_is_refetched(make_job, monkeypatch, data_dir):
+    """A truncated/partial file (ffprobe fails) must be re-fetched, not kept."""
+    job_id = make_job()
+    source_ref = _row(job_id).source_ref
+    _write_media(job_id, data_dir, "vid.mp4", content=b"truncated" * 8)
+    _stub_ffprobe_audio(monkeypatch, returncode=1, stdout="")
+
+    calls: list[str] = []
+
+    def fake_fetch(url, cfg, cancel_event=None):
+        calls.append(url)
+        path = _write_media(job_id, data_dir, "vid.mp4")
+        return DownloadResult(
+            file_path=str(path), platform="youtube", title="t", duration_s=1.0
+        )
+
+    monkeypatch.setattr(download_mod, "fetch_url", fake_fetch)
+    stage_download(job_id, _cfg(job_id, data_dir), threading.Event())
+
+    assert calls == [source_ref]
+
+
+def test_video_only_media_with_sidecar_skips_fetch(make_job, monkeypatch, data_dir):
+    """Video-only media is fine when a subtitle sidecar exists — the job is
+    subtitle-first and never needs audio."""
+    job_id = make_job()
+    _write_media(job_id, data_dir, "vid.mp4")
+    raw = data_dir / "jobs" / job_id / "raw"
+    (raw / "vid.subtitles.json").write_bytes(b'{"segments": []}')
+    _stub_ffprobe_audio(monkeypatch, returncode=0, stdout="")  # no audio stream
+
+    def boom(*args, **kwargs):
+        raise AssertionError("fetch_url must be skipped when a sidecar exists")
+
+    monkeypatch.setattr(download_mod, "fetch_url", boom)
+    stage_download(job_id, _cfg(job_id, data_dir), threading.Event())
+
+    assert _row(job_id).title is None
 
 
 def test_incomplete_download_markers_are_not_usable_media(make_job, monkeypatch, data_dir):

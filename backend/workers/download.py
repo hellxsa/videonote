@@ -63,12 +63,50 @@ _NOT_MEDIA_SUFFIXES = (
 )
 
 
+def _media_is_sufficient(path: Path, raw_dir: Path) -> bool:
+    """Is the on-disk media enough for the pipeline to proceed?
+
+    True when the file is probeable AND (it has an audio stream OR a
+    subtitle sidecar exists). 2026-12-31: the old skip-if-exists kept a
+    video-only B站 download (format-selector bug, no audio stream) on disk
+    across retries — transcription then failed with no_audio_stream forever.
+    A video-only file without a sidecar can never produce a transcript, so
+    it must be re-fetched. The probe also catches truncated/partial
+    downloads (ffprobe fails on them).
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+                str(path),
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False  # unprobeable: corrupt/partial -> re-fetch
+    if proc.stdout.strip():
+        return True  # audio stream -> ASR works
+    # No audio: usable only when a subtitle sidecar exists (subtitle-first).
+    try:
+        return any(
+            p.name.endswith(".subtitles.json") and p.stat().st_size > 0
+            for p in raw_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
 def _usable_media_file(cfg: JobConfig) -> Path | None:
-    """First non-empty file under raw/ that looks like finished source media.
+    """First non-empty file under raw/ that is finished AND sufficient media.
 
     When this returns a path, the download stage skips fetch_url: the media
-    is already on disk, so re-fetching would waste bandwidth and could
-    clobber a good file.
+    is already on disk and usable, so re-fetching would waste bandwidth and
+    could clobber a good file. Insufficient media (video-only without a
+    subtitle sidecar, or unprobeable/partial) does NOT count — the stage
+    re-fetches instead (see _media_is_sufficient).
     """
     raw_dir = cfg.raw_dir
     if not raw_dir.is_dir():
@@ -80,6 +118,14 @@ def _usable_media_file(cfg: JobConfig) -> Path | None:
         except OSError:
             continue
         if path.name.lower().endswith(_NOT_MEDIA_SUFFIXES):
+            continue
+        if not _media_is_sufficient(path, raw_dir):
+            logger.warning(
+                "download stage: existing media %s is insufficient for the "
+                "pipeline (no audio stream without a subtitle sidecar, or "
+                "unreadable); re-fetching",
+                path,
+            )
             continue
         return path
     return None

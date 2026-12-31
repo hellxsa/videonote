@@ -54,6 +54,7 @@
 
 ## 运维备忘
 
+- **重试语义（2026-12-31 起）**：下载阶段的「媒体已存在则跳过」带充分性校验——ffprobe 可解析 且（有音轨 或 有字幕 sidecar）才跳过；视频-only 无 sidecar 或不可解析的旧文件会被重新下载（修复：B 站格式串 bug 产生的无音轨旧文件让重试永远卡在 no_audio_stream）。
 - **一键运行：`./run.sh`**（启动全栈 + 打开浏览器；`--no-browser` / `status` / `down` / `--rebuild` 子命令见脚本头部注释）。注意：`down` 在 docker cp 补丁状态下会丢补丁；镜像重建成功后恢复安全。前端 dev server 以完全脱离方式启动（sh -c 双重 fork + exit 0 + stdio 重定向，npm 树由 launchd 收养），脚本退出不等待、不持有管道——三个坑都实测踩过，改动启动方式前先读 run.sh 内注释。
 - 栈：`docker compose up -d`（postgres/redis/backend/worker）。worker 容器同时跑 sweeper（清扫 + TTL + RQ 修剪）。
 - 配置：`.env`（gitignore）：VNS_LLM_BASE_URL/API_KEY/MODEL；compose 经 env_file 注入容器（required:false）。
