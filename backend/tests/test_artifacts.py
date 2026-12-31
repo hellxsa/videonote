@@ -111,3 +111,19 @@ def test_artifacts_other_user_404(client, auth_headers, enqueue_mock):
         client.get(f"/api/jobs/{job_id}/artifacts/note_md/content", headers=headers_b).status_code
         == 404
     )
+
+
+def test_list_artifacts_exposes_meta(client, auth_headers, enqueue_mock, session):
+    """WP-8 results page reads frame paths and PPT stats from artifact meta."""
+    headers_a, _ = auth_headers
+    job_id = _make_job(client, headers_a)
+    meta = {"frames": ["/data/jobs/x/gen/frames/frame_00_00.jpg"], "count": 1, "max_frames": 60}
+    artifact = Artifact(
+        job_id=job_id, kind=ArtifactKind.FRAMES, path="gen/frames",
+        mime="application/octet-stream", size_bytes=10, meta=meta,
+    )
+    session.add(artifact)
+    session.commit()
+
+    items = client.get(f"/api/jobs/{job_id}/artifacts", headers=headers_a).json()["items"]
+    assert items[0]["meta"] == meta

@@ -5,6 +5,7 @@ ASR or LLM work ever happens in this module (docs/CONTRACTS.md).
 """
 from __future__ import annotations
 
+import mimetypes
 import shutil
 from pathlib import Path
 from typing import Annotated
@@ -316,6 +317,10 @@ def list_artifacts(job_id: str, user: CurrentUser, session: DbSession) -> dict:
                 "id": artifact.id,
                 "kind": artifact.kind.value,
                 "mime": artifact.mime,
+                # WP-8: the results page reads per-kind meta from here —
+                # FRAMES lists the frame files (gallery + per-frame endpoint),
+                # PPTX/SLIDES_JSON carry slide count/theme/token usage.
+                "meta": artifact.meta,
                 "size_bytes": artifact.size_bytes,
                 "created_at": (
                     artifact.created_at.isoformat() if artifact.created_at else None
@@ -366,6 +371,148 @@ def artifact_content(job_id: str, kind: ArtifactKind, user: CurrentUser, session
         # instead of letting browsers try to render it inline.
         return FileResponse(resolved, media_type=artifact.mime, filename=resolved.name)
     return FileResponse(resolved, media_type=artifact.mime)
+
+
+# --- WP-8 additions: per-frame serving and Range-capable source media ------
+# Both exist for the results page: the frame gallery needs individual
+# images (the FRAMES artifact row points at the directory, per-frame
+# serving was deferred to WP-8 by WP-4/WP-5) and the transcript-tab
+# player needs byte ranges to seek (FileResponse ignores Range).
+
+_FRAMES_SUBDIR = Path("gen") / "frames"
+
+# Suffixes that never count as source media (mirrors workers/common.py
+# NOT_MEDIA_SUFFIXES: in-progress markers, subtitle sidecars, cover images).
+_MEDIA_SKIP_SUFFIXES = (".ytdl", ".part", ".temp", ".json", ".jpg", ".jpeg", ".png", ".webp")
+
+# Video containers win over audio when raw/ holds several finished files
+# (mirrors workers/common.py VIDEO_SUFFIXES).
+_MEDIA_VIDEO_SUFFIXES = frozenset(
+    {
+        ".mp4", ".mkv", ".webm", ".mov", ".m4v",
+        ".avi", ".flv", ".ts", ".mpg", ".mpeg", ".wmv", ".3gp",
+    }
+)
+
+def _safe_basename(name: str) -> str | None:
+    """A plain printable basename, or None when the value tries to escape.
+
+    Path separators (both styles) reject the name outright instead of being
+    stripped: a client-supplied frame name has nothing worth salvaging, and
+    refusing keeps the containment check below the only defense, not a
+    convenience.
+    """
+    if not name or not name.isprintable():
+        return None
+    if "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    return name
+
+
+def _resolve_under(base: Path, candidate: Path) -> Path | None:
+    """Resolve ``candidate``, keeping it only when it stays inside ``base``."""
+    resolved = candidate.resolve()
+    return resolved if resolved.is_relative_to(base) else None
+
+
+@router.get("/{job_id}/frames/{filename}")
+def get_frame(job_id: str, filename: str, user: CurrentUser, session: DbSession):
+    """Serve one keyframe image from gen/frames/ (owner only).
+
+    Same traversal-guard style as the artifact content endpoint: whatever
+    name arrives, the bytes served must live inside this job's frames dir.
+    Only ``.jpg`` files are served (the dir also holds a ``.done`` marker).
+    """
+    job = _get_owned_job(session, job_id, user)
+    name = _safe_basename(filename)
+    if name is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "path_forbidden", "message": "Frame name must be a plain file name."},
+        )
+    base = (job_dir(job.id) / _FRAMES_SUBDIR).resolve()
+    candidate = _resolve_under(base, base / name)
+    if candidate is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "path_forbidden",
+                "message": "Frame path points outside the job directory.",
+            },
+        )
+    if candidate.suffix.lower() != ".jpg" or not candidate.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "artifact_missing", "message": "Frame file is not on disk."},
+        )
+    return FileResponse(candidate, media_type="image/jpeg")
+
+
+def _source_media_path(job: Job) -> Path | None:
+    """The raw source media file for a job, or None when nothing is usable.
+
+    UPLOAD: the API-written file under raw/<source_ref>. URL: the best
+    finished file the download stage left under raw/ (video preferred).
+    Mirrors backend/workers/common.resolve_source_media without importing
+    the worker package into the web process.
+    """
+    raw_dir = job_dir(job.id) / "raw"
+    if job.source_type is SourceType.UPLOAD:
+        name = sanitize_filename(job.source_ref)
+        candidate = raw_dir / name if name else None
+        return candidate if candidate is not None and candidate.is_file() else None
+    if not raw_dir.is_dir():
+        return None
+    candidates: list[Path] = []
+    for path in sorted(raw_dir.iterdir()):
+        try:
+            if not path.is_file() or path.stat().st_size == 0:
+                continue
+        except OSError:
+            continue
+        if path.name.lower().endswith(_MEDIA_SKIP_SUFFIXES):
+            continue
+        candidates.append(path)
+    for path in candidates:
+        if path.suffix.lower() in _MEDIA_VIDEO_SUFFIXES:
+            return path
+    return candidates[0] if candidates else None
+
+
+@router.get("/{job_id}/media")
+def get_job_media(job_id: str, user: CurrentUser, session: DbSession):
+    """Raw source media for the transcript-tab player (owner only).
+
+    The <video> element seeks via HTTP byte ranges. Starlette's FileResponse
+    (the locked 1.x line) implements the RFC 9110 section 14 range pattern
+    itself — single 206, multipart 206, 416 with Content-Range, If-Range —
+    so this endpoint adds only the ownership check and the path-under-job-dir
+    guard, not hand-rolled range parsing.
+    """
+    job = _get_owned_job(session, job_id, user)
+    media = _source_media_path(job)
+    if media is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "media_not_found",
+                "message": "No source media on disk for this job.",
+            },
+        )
+    base = job_dir(job.id).resolve()
+    resolved = _resolve_under(base, media)
+    if resolved is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "path_forbidden",
+                "message": "Media path points outside the job directory.",
+            },
+        )
+    media_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+    # FileResponse sets Accept-Ranges: bytes and serves Range requests as
+    # 206/multipart-206 on its own; 400 on malformed, 416 on unsatisfiable.
+    return FileResponse(resolved, media_type=media_type)
 
 
 @router.post("/{job_id}/retry")
