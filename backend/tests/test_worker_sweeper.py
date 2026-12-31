@@ -117,3 +117,34 @@ def test_sweep_falls_open_when_registry_check_fails(worker_db, enqueue_mock, mon
 
     monkeypatch.setattr(sweeper, "_in_flight_job_ids", boom)
     assert sweep_stale_jobs() == [job_id]
+
+
+def test_maintenance_gate_is_hourly():
+    assert sweeper.MAINTENANCE_GATE_S == sweeper.SWEEP_INTERVAL_S * 60
+
+
+def test_run_maintenance_invokes_ttl_cleanup(worker_db, data_dir, monkeypatch):
+    calls: list[dict] = []
+
+    def fake_cleanup(*, dry_run=False, **kwargs):
+        calls.append({"dry_run": dry_run})
+        return {"disabled": False, "deleted": []}
+
+    monkeypatch.setattr(sweeper.cleanup_mod, "cleanup_expired_jobs", fake_cleanup)
+    result = sweeper.run_maintenance()
+    assert calls == [{"dry_run": False}]
+    assert result["ttl"]["deleted"] == []
+
+    sweeper.run_maintenance(dry_run=True)
+    assert calls == [{"dry_run": False}, {"dry_run": True}]
+
+
+def test_run_maintenance_swallows_cleanup_failure(worker_db, monkeypatch):
+    """Housekeeping failures must never stall the crash-recovery loop."""
+
+    def boom(*, dry_run=False, **kwargs):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(sweeper.cleanup_mod, "cleanup_expired_jobs", boom)
+    result = sweeper.run_maintenance()  # must not raise
+    assert result["ttl"] == {"error": True}

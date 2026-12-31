@@ -25,6 +25,7 @@ from rq.job import Job as RQJob
 from rq.registry import StartedJobRegistry
 from sqlalchemy import select
 
+from backend.app import cleanup as cleanup_mod
 from backend.app import db as db_mod
 from backend.app import queue as queue_mod
 from backend.app.models import Job, JobStatus
@@ -34,6 +35,13 @@ logger = logging.getLogger(__name__)
 # WP-3 kickoff constants: stale threshold 5 min, sweep interval 60s.
 STALE_AFTER_S = 300
 SWEEP_INTERVAL_S = 60
+
+# WP-9 maintenance gate: artifact TTL cleanup (and, later, RQ registry
+# pruning) runs every SWEEP_INTERVAL_S * 60 seconds (~hourly), not every
+# sweep tick — the stale-job query is cheap, directory deletion and
+# registry fetches are not. TTL_DAYS=0 disables the cleanup inside
+# backend.app.cleanup regardless of the gate.
+MAINTENANCE_GATE_S = SWEEP_INTERVAL_S * 60
 
 # The only RQ task the sweeper enqueues; used to filter registry entries.
 PROCESS_JOB_FUNC = "backend.workers.tasks.process_job"
@@ -117,6 +125,22 @@ def _in_flight_job_ids() -> set[str]:
     return in_flight
 
 
+def run_maintenance(*, dry_run: bool = False) -> dict:
+    """Hourly-gate housekeeping (WP-9). Best-effort, never fatal.
+
+    Each task is isolated: a failure in one is logged and recorded in the
+    result dict, never propagated — housekeeping must not stall the
+    sweeper's crash-recovery loop.
+    """
+    results: dict = {}
+    try:
+        results["ttl"] = cleanup_mod.cleanup_expired_jobs(dry_run=dry_run)
+    except Exception:
+        logger.exception("sweeper: ttl cleanup failed")
+        results["ttl"] = {"error": True}
+    return results
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -127,11 +151,17 @@ def main() -> None:
         SWEEP_INTERVAL_S,
         STALE_AFTER_S,
     )
+    # Run maintenance on the first tick too: a worker restart right after
+    # deploy should not postpone an overdue cleanup by a full hour.
+    next_maintenance = 0.0
     while True:
         try:
             sweep_stale_jobs()
         except Exception:
             logger.exception("sweeper: sweep cycle failed; continuing")
+        if time.monotonic() >= next_maintenance:
+            run_maintenance()
+            next_maintenance = time.monotonic() + MAINTENANCE_GATE_S
         time.sleep(SWEEP_INTERVAL_S)
 
 

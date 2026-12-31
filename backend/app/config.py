@@ -30,6 +30,13 @@ class Settings(BaseSettings):
     rate_limit_api_per_min: int = 120
     rate_limit_auth_per_min: int = 10
 
+    # Daily artifact TTL: the sweeper's hourly maintenance gate deletes jobs
+    # (DB rows + data/jobs/<id> dirs) whose created_at is older than this.
+    # 0 disables cleanup entirely. data/models and data/config are NEVER
+    # touched (VideoNote-MCP cleanup semantics: the shared model cache and
+    # config survive; only per-job artifacts expire).
+    artifact_ttl_days: int = 30
+
     # MVP platform whitelist (plan section 1). Anything else gets a clear 422.
     # Douyin/Xiaohongshu/Kuaishou need login state and are out of scope for a
     # public site.
