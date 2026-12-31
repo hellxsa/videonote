@@ -348,7 +348,7 @@ def create_url_job(
 
     ensure_job_dirs(job.id)
     try:
-        queue.enqueue("process_job", job.id)
+        queue.enqueue_process_job(job.id, job.status.value)
     except Exception:
         # Design choice: the queue is the only thing that makes "work exists"
         # true. If enqueue fails the job would sit PENDING forever with no
@@ -638,7 +638,7 @@ def retry_job(job_id: str, user: CurrentUser, session: DbSession) -> dict:
     job.set_status(JobStatus.PENDING, "Retried by user")
     session.flush()
     try:
-        queue.enqueue("process_job", job.id)
+        queue.enqueue_process_job(job.id, job.status.value)
     except Exception:
         # Dispatch failed: roll the status back to FAILED so the job stays
         # retryable instead of sitting PENDING with no worker ever claiming it.
@@ -712,7 +712,7 @@ async def create_upload_job(
         ) from None
 
     try:
-        queue.enqueue("process_job", job.id)
+        queue.enqueue_process_job(job.id, job.status.value)
     except Exception:
         discard_job(session, user, job, remove_files=True)
         raise HTTPException(

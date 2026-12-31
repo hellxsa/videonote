@@ -69,9 +69,9 @@ def sweep_stale_jobs() -> list[str]:
     """Re-enqueue process_job for stale active jobs. Returns re-enqueued ids."""
     cutoff = datetime.now(UTC) - timedelta(seconds=STALE_AFTER_S)
     with db_mod.SessionLocal() as session:
-        stale_ids = list(
-            session.scalars(
-                select(Job.id)
+        stale_rows = list(
+            session.execute(
+                select(Job.id, Job.status)
                 .where(
                     Job.status.in_(ACTIVE_STATUSES),
                     Job.updated_at < cutoff,
@@ -91,12 +91,13 @@ def sweep_stale_jobs() -> list[str]:
             "sweeper: in-flight check failed; enqueueing all stale jobs", exc_info=True
         )
         in_flight = set()
-    for job_id in stale_ids:
+    for job_id, status in stale_rows:
         if job_id in in_flight:
             skipped += 1
             continue
         try:
-            queue_mod.enqueue("process_job", job_id)
+            # Stage-appropriate execution budget (see queue.STATUS_STAGE_TIMEOUTS).
+            queue_mod.enqueue_process_job(job_id, status.value)
             requeued.append(job_id)
         except Exception:
             # Redis down: log and move on; the next sweep retries.

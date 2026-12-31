@@ -186,7 +186,7 @@ def test_retry_failed_back_to_pending_and_enqueued(client, auth_headers, session
     assert resp.status_code == 200
     assert resp.json()["status"] == "pending"
     assert session.get(Job, job_id).status is JobStatus.PENDING
-    assert enqueue_mock == [("process_job", (job_id,), {})]
+    assert enqueue_mock == [("process_job", (job_id,), {"job_timeout": 600})]
 
 
 def test_retry_pending_409(client, auth_headers):

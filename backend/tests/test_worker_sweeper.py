@@ -50,9 +50,9 @@ def test_sweep_picks_only_stale_active_jobs(worker_db, enqueue_mock):
     assert {done_old, cancelled_old, failed_old}.isdisjoint(requeued)
     assert sorted(enqueue_mock) == sorted(
         [
-            ("process_job", (stale_pending,), {}),
-            ("process_job", (stale_downloading,), {}),
-            ("process_job", (stale_transcribing,), {}),
+            ("process_job", (stale_pending,), {"job_timeout": 600}),
+            ("process_job", (stale_downloading,), {"job_timeout": 7200}),
+            ("process_job", (stale_transcribing,), {"job_timeout": 900}),
         ]
     )
 

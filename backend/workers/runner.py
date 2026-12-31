@@ -315,7 +315,7 @@ def _complete_final_stage(job_id: str, stage: Stage) -> None:
         )
 
 
-def _enqueue_next_stage(job_id: str) -> None:
+def _enqueue_next_stage(job_id: str, stage: Stage) -> None:
     """Chain the next stage right after a successful one.
 
     Stage transitions used to wait for the orphan sweeper's stale
@@ -327,9 +327,12 @@ def _enqueue_next_stage(job_id: str) -> None:
     being contiguous (each stage's to_status == the next stage's
     from_status); a Redis blip here must never fail a completed stage —
     the sweeper reclaims the job at the next stale tick.
+
+    The budget for the NEXT stage is resolved from its from_status (the
+    job's status now) — see queue.STATUS_STAGE_TIMEOUTS.
     """
     try:
-        queue_mod.enqueue("process_job", job_id)
+        queue_mod.enqueue_process_job(job_id, stage.to_status.value)
     except Exception:
         logger.exception(
             "process_job: chain enqueue failed for %s; sweeper will reclaim",
@@ -362,7 +365,7 @@ def process_job(job_id: str) -> None:
         cfg.job_dir.mkdir(parents=True, exist_ok=True)
         stage.fn(job_id, cfg, cancel_event)
         _complete_final_stage(job_id, stage)
-        _enqueue_next_stage(job_id)
+        _enqueue_next_stage(job_id, stage)
         logger.info("process_job: job %s finished stage '%s'", job_id, stage.name)
     except TaskCancelledError:
         # The API owns CANCELLED; the stage stopped cooperatively. Quiet.

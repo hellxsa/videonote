@@ -20,7 +20,7 @@ def test_small_upload_ok(client, auth_headers, enqueue_mock, data_dir, session):
     assert resp.status_code == 201
     job_id = resp.json()["job_id"]
 
-    assert enqueue_mock == [("process_job", (job_id,), {})]
+    assert enqueue_mock == [("process_job", (job_id,), {"job_timeout": 600})]
     job = session.get(Job, job_id)
     assert job.source_type is SourceType.UPLOAD
     assert job.source_ref == "clip.mp4"

@@ -47,11 +47,12 @@ def _install_stage(monkeypatch, fn, from_status=JobStatus.PENDING, to_status=Job
 @pytest.fixture(autouse=True)
 def _chain_enqueue_calls(monkeypatch):
     """The runner chains stages via queue.enqueue — keep tests Redis-free and
-    record the calls so chaining behaviour is assertable."""
+    record the calls (with kwargs: the stage-appropriate job_timeout) so
+    chaining behaviour is assertable."""
     calls: list[tuple] = []
 
     def _fake_enqueue(task: str, *args, **kwargs) -> str:
-        calls.append((task, args))
+        calls.append((task, args, kwargs))
         return "stub-rq-id"
 
     monkeypatch.setattr("backend.app.queue.enqueue", _fake_enqueue)
@@ -396,7 +397,11 @@ def test_successful_stage_chains_next_task(
     runner.process_job(job_id)
 
     assert seen == [job_id]
-    assert _chain_enqueue_calls == [("process_job", (job_id,))]
+    # The next task is enqueued immediately, with the budget of the stage
+    # that starts at the job's new status (downloading -> transcribe -> 7200s).
+    assert _chain_enqueue_calls == [
+        ("process_job", (job_id,), {"job_timeout": 7200})
+    ]
 
 
 def test_failed_stage_does_not_chain(
