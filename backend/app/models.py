@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     JSON,
+    Date,
     DateTime,
     Enum,
     Float,
@@ -112,6 +113,12 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(256))
     quota_jobs: Mapped[int] = mapped_column(Integer, default=100)
     quota_used: Mapped[int] = mapped_column(Integer, default=0)
+    # WP-9 daily quota period: the server-local date quota_used belongs to.
+    # NULL (legacy rows from before the migration) means "no period yet" —
+    # the next atomic deduction lazily resets quota_used and stamps today.
+    # The reset itself happens inside the conditional UPDATE in jobs.py,
+    # never as a separate read-then-write.
+    quota_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

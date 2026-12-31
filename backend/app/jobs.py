@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import mimetypes
 import shutil
+from datetime import date
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit, urlunsplit
@@ -14,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import Session
 
 from backend.app import queue
@@ -139,11 +140,61 @@ def ensure_job_dirs(job_id: str) -> Path:
     return base
 
 
-def check_quota(user: User) -> None:
-    # MVP: read-then-write check. Two truly concurrent creations could both
-    # pass; atomic deduction (conditional UPDATE ... WHERE quota_used <
-    # quota_jobs) is WP-9 hardening per the plan.
-    if user.quota_used >= user.quota_jobs:
+def _quota_today():
+    """The quota period key: the server's LOCAL date.
+
+    MVP choice: no timezone table exists, so "today" is the server clock's
+    date, not the user's. A user in another timezone sees the period roll
+    at the server's midnight — documented deferral, not a bug.
+    """
+    return date.today()
+
+
+def consume_quota(session: Session, user: User) -> None:
+    """Atomic quota deduction with a lazy daily reset (WP-9).
+
+    ONE conditional UPDATE — no read-then-write — so two concurrent
+    creations cannot both pass at the cap (the race flagged in e6865de):
+
+        UPDATE users SET
+            quota_used = CASE WHEN <fresh period> THEN 1 ELSE quota_used + 1 END,
+            quota_date = :today
+         WHERE id = :uid
+           AND ((<fresh period> AND quota_jobs > 0)
+                OR (NOT <fresh period> AND quota_used < quota_jobs))
+
+    <fresh period> is ``quota_date IS DISTINCT FROM :today`` (SQLAlchemy's
+    is_distinct_from: NULL-safe on both PG and SQLite), which folds the
+    daily reset into the same statement: a stale (or NULL) period resets
+    quota_used to 0 and stamps today, then increments to 1. The
+    ``quota_jobs > 0`` guard on the fresh branch keeps a zero-quota user
+    (admin-revoked account) at 403 even when the period is new — a reset
+    restores the allowance, it never creates one from nothing.
+
+    Concurrency: the WHERE clause is evaluated against the row under its
+    write lock. On PostgreSQL (READ COMMITTED) a second concurrent
+    transaction blocks on the row lock, then RE-EVALUATES the predicate
+    against the committed row and sees quota_used at the cap -> rowcount 0.
+    SQLite serializes writers the same way. Either way exactly one request
+    wins the last slot; the loser gets rowcount 0 -> 403 quota_exceeded.
+    """
+    today = _quota_today()
+    fresh = User.quota_date.is_distinct_from(today)
+    result = session.execute(
+        update(User)
+        .where(User.id == user.id)
+        .where(
+            or_(
+                and_(fresh, User.quota_jobs > 0),
+                and_(~fresh, User.quota_used < User.quota_jobs),
+            )
+        )
+        .values(
+            quota_used=case((fresh, 1), else_=User.quota_used + 1),
+            quota_date=today,
+        )
+    )
+    if result.rowcount == 0:
         raise HTTPException(
             status_code=403,
             detail={
@@ -163,7 +214,19 @@ def discard_job(session: Session, user: User, job: Job, *, remove_files: bool) -
     away, so the client can retry cleanly and no orphan state survives.
     """
     session.delete(job)
-    user.quota_used = max(0, user.quota_used - 1)
+    # Refund the atomic deduction, but only within the same quota period:
+    # if the day rolled over between deduction and refund, the new period
+    # starts fresh and there is nothing to refund. Conditional decrement,
+    # not an ORM assignment: the in-memory user row may be stale.
+    session.execute(
+        update(User)
+        .where(
+            User.id == user.id,
+            User.quota_date == _quota_today(),
+            User.quota_used > 0,
+        )
+        .values(quota_used=User.quota_used - 1)
+    )
     session.commit()
     if remove_files:
         shutil.rmtree(job_dir(job.id), ignore_errors=True)
@@ -228,7 +291,7 @@ def create_url_job(
     body: UrlJobRequest, user: CurrentUser, session: DbSession
 ) -> dict:
     sanitized_url, platform = sanitize_url(body.url)
-    check_quota(user)
+    consume_quota(session, user)
 
     job = Job(
         user_id=user.id,
@@ -236,7 +299,6 @@ def create_url_job(
         source_ref=sanitized_url,
         platform=platform,
     )
-    user.quota_used += 1
     session.add(job)
     session.commit()  # job.id assigned; status defaults to PENDING
 
@@ -570,11 +632,10 @@ async def create_upload_job(
                     + "."
                 ),
             },
-        )
-    check_quota(user)
+    )
+    consume_quota(session, user)
 
     job = Job(user_id=user.id, source_type=SourceType.UPLOAD, source_ref=filename)
-    user.quota_used += 1
     session.add(job)
     session.commit()
 
