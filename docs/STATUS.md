@@ -54,6 +54,7 @@
 
 ## 运维备忘
 
+- **LLM 上下文 128k（2026-12-31 起）**：上下文窗口是网关属性，存 `llm_gateway_config.max_context_tokens`（默认 131072，/settings 页可改，4096–2000000 夹取）。note 阶段分块预算 = 上下文 − 32768 余量（128k → ~96k/块，长视频单次调用吞下），下限 12000（vendored 基线）。输出预算同步上调：DEFAULT 16384 / 重试 32768（reasoning 模型余量）。slides 是单次无分块调用（输入为笔记 markdown），不受分块预算影响。
 - **任务超时预算（2026-12-31 起）**：RQ 默认 180s 会杀掉长视频转写（CPU whisper RTF~0.5）。所有 process_job 入队点（API 创建/重试/上传、sweeper、runner 链式）统一走 `queue.enqueue_process_job(job_id, status)`，按「该状态启动的阶段」给预算：download 600s / **transcribe 7200s** / frames 900s / note 3600s / ppt 3600s。rq 按 per-job `job.timeout` 执行（worker/base.py），**改预算不需要重启/重建容器**；预算表在 `backend/app/queue.py:STATUS_STAGE_TIMEOUTS`，测试钉住每个 ACTIVE 状态都有显式预算。
 - **LLM 网关界面配置（2026-12-31 起）**：`/settings` 页（导航「设置」按钮）可改 base URL / API key / model，存 DB、优先于 .env、**下一个任务即生效无需重启**。key 只写不读（界面显示掩码，留空=保持不变）。任何登录用户可改（本地网络 MVP 取舍；管理员令牌门是后续项）。⚠ **容器启动脚本会跑 alembic——迁移文件必须 docker cp 到每个容器（backend 和 worker 都要），否则下次启动报 "Can't locate revision" 崩掉**（worker 已踩过一次）。
 - **重试语义（2026-12-31 起）**：下载阶段的「媒体已存在则跳过」带充分性校验——ffprobe 可解析 且（有音轨 或 有字幕 sidecar）才跳过；视频-only 无 sidecar 或不可解析的旧文件会被重新下载（修复：B 站格式串 bug 产生的无音轨旧文件让重试永远卡在 no_audio_stream）。

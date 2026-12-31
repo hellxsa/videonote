@@ -29,6 +29,7 @@ def test_get_unconfigured(client, auth_headers):
         "base_url": "",
         "model": "",
         "api_key_masked": "",
+        "max_context_tokens": 131072,
     }
 
 
@@ -139,3 +140,69 @@ def test_no_config_anywhere_is_none(client, data_dir, monkeypatch):
 
     cfg = build_job_config(data_dir / "jobs" / "x")
     assert cfg.llm is None
+
+
+# --- context window (128k, 2026-12-31) --------------------------------------
+
+
+def test_put_context_window_roundtrips(client, auth_headers):
+    headers_a, _ = auth_headers
+    resp = client.put(
+        "/api/llm-config",
+        headers=headers_a,
+        json={
+            "base_url": "http://gw:1/v1",
+            "api_key": "k",
+            "model": "m",
+            "max_context_tokens": 65536,
+        },
+    )
+    assert resp.json()["max_context_tokens"] == 65536
+    got = client.get("/api/llm-config", headers=headers_a).json()
+    assert got["max_context_tokens"] == 65536
+
+
+def test_context_window_clamped(client, auth_headers):
+    headers_a, _ = auth_headers
+    resp = client.put(
+        "/api/llm-config",
+        headers=headers_a,
+        json={"base_url": "http://gw:1/v1", "model": "m", "max_context_tokens": 100},
+    )
+    assert resp.status_code == 422
+
+
+def test_db_context_reaches_job_config(client, data_dir, monkeypatch):
+    monkeypatch.setattr(settings, "llm_base_url", "http://env:1/v1")
+    monkeypatch.setattr(settings, "llm_api_key", "envkey")
+    with db_mod.SessionLocal() as s:
+        row = LlmGatewayConfig(id=1)
+        row.base_url, row.api_key, row.model = "http://db:2/v1", "dbkey", "db-model"
+        row.max_context_tokens = 262144
+        s.add(row)
+        s.commit()
+
+    cfg = build_job_config(data_dir / "jobs" / "x")
+    assert cfg.llm is not None
+    assert cfg.llm.max_context_tokens == 262144
+
+
+def test_env_fallback_context_defaults_to_128k(client, data_dir, monkeypatch):
+    monkeypatch.setattr(settings, "llm_base_url", "http://env:1/v1")
+    monkeypatch.setattr(settings, "llm_api_key", "envkey")
+
+    cfg = build_job_config(data_dir / "jobs" / "x")
+    assert cfg.llm is not None
+    assert cfg.llm.max_context_tokens == 131072
+
+
+def test_chunk_budget_derivation():
+    """128k window -> ~96k input chunks; tiny windows floor at the vendored
+    12k baseline; the 32768 headroom covers prompts + reasoning."""
+    from engine.config import LLMConfig
+    from engine.llm_base import chunk_budget
+
+    assert LLMConfig(base_url="u", api_key="k", model="m").max_context_tokens == 131072
+    assert chunk_budget(131072) == 98304
+    assert chunk_budget(262144) == 229376
+    assert chunk_budget(8192) == 12000  # floor: never below the vendored default

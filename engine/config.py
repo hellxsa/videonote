@@ -21,6 +21,11 @@ class LLMConfig:
     base_url: str
     api_key: str = field(repr=False)
     model: str
+    # Gateway context window in tokens. The notes facade derives the
+    # per-chunk input budget from it (engine.llm_base.chunk_budget).
+    # 131072 = 128k — the deployment's gateway (2026-12-31); editable per
+    # gateway from the UI (/settings -> llm_gateway_config.max_context_tokens).
+    max_context_tokens: int = 131072
 
 
 @dataclass(frozen=True)

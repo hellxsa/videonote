@@ -190,6 +190,9 @@ class LlmGatewayConfig(Base):
     base_url: Mapped[str] = mapped_column(String(512), default="")
     api_key: Mapped[str] = mapped_column(String(256), default="")
     model: Mapped[str] = mapped_column(String(256), default="")
+    # Gateway context window (tokens); 131072 = 128k. The notes facade
+    # derives the per-chunk input budget from it (engine.llm_base).
+    max_context_tokens: Mapped[int] = mapped_column(Integer, default=131072)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )

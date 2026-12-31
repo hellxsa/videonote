@@ -37,12 +37,16 @@ class LlmConfigView(BaseModel):
     base_url: str = ""
     model: str = ""
     api_key_masked: str = ""
+    max_context_tokens: int = 131072
 
 
 class LlmConfigUpdate(BaseModel):
     base_url: str = Field(default="", max_length=512)
     api_key: str = Field(default="", max_length=256, repr=False)
     model: str = Field(default="", max_length=256)
+    # Context window in tokens (131072 = 128k). Clamped to a sane range;
+    # the notes facade derives the per-chunk input budget from it.
+    max_context_tokens: int = Field(default=131072, ge=4096, le=2_000_000)
 
 
 def _mask(key: str) -> str:
@@ -61,6 +65,7 @@ def _view(row: LlmGatewayConfig | None) -> LlmConfigView:
         base_url=row.base_url,
         model=row.model,
         api_key_masked=_mask(row.api_key),
+        max_context_tokens=row.max_context_tokens or 131072,
     )
 
 
@@ -85,6 +90,7 @@ def put_llm_config(
     if body.api_key:  # empty = keep the stored key (UI shows the mask)
         row.api_key = body.api_key
     row.model = body.model.strip()
+    row.max_context_tokens = body.max_context_tokens
     session.commit()
     session.refresh(row)
     return _view(row)

@@ -53,8 +53,22 @@ logger = logging.getLogger(__name__)
 # generous; the single retry doubles it. n_ctx on the operator gateway is
 # 524288, so prompt+output headroom is not a concern. (Moved here from
 # engine/notes.py in WP-7; notes.py re-exports both names.)
-DEFAULT_MAX_TOKENS = 8192
-RETRY_MAX_TOKENS = 16384
+DEFAULT_MAX_TOKENS = 16384
+RETRY_MAX_TOKENS = 32768
+
+# Per-chunk input budget derivation (2026-12-31, 128k context): the context
+# window also carries the system prompt, frame block, outline injection, and
+# the model's reasoning — so the transcript chunk gets context minus this
+# headroom. 131072 - 32768 = 98304 (~96k input per chunk on a 128k gateway).
+# The floor is the vendored UniversalGPT default: never chunk smaller than
+# the upstream baseline even on a tiny-context gateway.
+CONTEXT_HEADROOM_TOKENS = 32768
+MIN_CHUNK_TOKENS = 12000
+
+
+def chunk_budget(context_tokens: int) -> int:
+    """Per-chunk transcript input budget for a gateway context window."""
+    return max(MIN_CHUNK_TOKENS, context_tokens - CONTEXT_HEADROOM_TOKENS)
 
 
 class GatewayChokePoint:

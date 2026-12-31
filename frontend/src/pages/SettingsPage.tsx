@@ -15,6 +15,7 @@ export function SettingsPage() {
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("");
+  const [maxContext, setMaxContext] = useState("131072");
   const [masked, setMasked] = useState("");
   const [configured, setConfigured] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -27,6 +28,7 @@ export function SettingsPage() {
         setModel(cfg.model);
         setMasked(cfg.api_key_masked);
         setConfigured(cfg.configured);
+        setMaxContext(String(cfg.max_context_tokens || 131072));
       })
       .catch(() => setStatus({ kind: "err", text: "加载配置失败，请确认已登录" }))
       .finally(() => setLoading(false));
@@ -41,6 +43,7 @@ export function SettingsPage() {
         base_url: baseUrl.trim(),
         api_key: apiKey,
         model: model.trim(),
+        max_context_tokens: Number(maxContext) || 131072,
       });
       setMasked(res.api_key_masked);
       setConfigured(res.configured);
@@ -123,6 +126,26 @@ export function SettingsPage() {
               placeholder="Qwen4-35B-A3B GSQ-RCO Q4_K_S DFlash2"
               required
             />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs text-slate-400" htmlFor="llm-context">
+              上下文窗口（tokens）
+            </label>
+            <input
+              id="llm-context"
+              type="number"
+              min={4096}
+              max={2000000}
+              step={1024}
+              className={inputCls}
+              value={maxContext}
+              onChange={(e) => setMaxContext(e.target.value)}
+              required
+            />
+            <p className="mt-1 text-[11px] text-slate-600">
+              128k = 131072。转写分块预算 = 上下文 − 32768 余量；越长单次调用吞下的转写越多。
+            </p>
           </div>
 
           {status && (

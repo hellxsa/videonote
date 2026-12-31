@@ -10,12 +10,14 @@ export interface LlmConfigView {
   base_url: string;
   model: string;
   api_key_masked: string;
+  max_context_tokens: number;
 }
 
 export interface LlmConfigUpdate {
   base_url: string;
   api_key: string;
   model: string;
+  max_context_tokens: number;
 }
 
 export async function getLlmConfig(): Promise<LlmConfigView> {

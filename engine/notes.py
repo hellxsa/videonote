@@ -66,6 +66,7 @@ from engine.llm_base import (
     DEFAULT_MAX_TOKENS,
     RETRY_MAX_TOKENS,
     GatewayChokePoint,
+    chunk_budget,
 )
 from engine.vendor.exceptions.task import check_cancel
 from engine.vendor.gpt.provider.OpenAI_compatible_provider import (
@@ -385,6 +386,10 @@ def generate_note(
         client=provider.get_client,
         model=cfg.llm.model,
         frame_block=frame_block,
+        # 128k-aware chunking (2026-12-31): the transcript chunk budget is
+        # derived from the gateway's context window (LLMConfig.max_context_tokens)
+        # instead of the vendored 12k default — long videos stay in ONE call.
+        max_tokens_per_chunk=chunk_budget(cfg.llm.max_context_tokens),
     )
     source = GPTSource(segment=segments, title=title, tags="")
 

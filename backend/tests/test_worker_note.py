@@ -226,11 +226,12 @@ def _stub_provider(monkeypatch, client: FakeOpenAIClient) -> FakeOpenAIClient:
     return client
 
 
-def _llm_cfg(tmp_path) -> JobConfig:
+def _llm_cfg(tmp_path, max_context_tokens: int = 131072) -> JobConfig:
     return JobConfig(
         job_dir=tmp_path,
         llm=LLMConfig(
-            base_url="http://fake-gateway/v1", api_key="fake-key", model="fake-model"
+            base_url="http://fake-gateway/v1", api_key="fake-key", model="fake-model",
+            max_context_tokens=max_context_tokens,
         ),
     )
 
@@ -652,6 +653,10 @@ def test_long_transcript_chunks_and_merges(tmp_path, monkeypatch):
     # combines the partials. Exercises the facade's merge-prompt override
     # (the live corpus transcripts all fit one chunk) and the outline
     # injection for chunk 2.
+    #
+    # A small context window (32768) keeps the derived chunk budget at the
+    # 12000 floor, so these ~18k-char segments split into two chunks; the
+    # 128k default (98304 budget) would fit them in one call.
     transcript = _write_transcript(
         "merge",
         tmp_path,
@@ -668,7 +673,7 @@ def test_long_transcript_chunks_and_merges(tmp_path, monkeypatch):
     )
 
     result = generate_note(
-        _llm_cfg(tmp_path), transcript, None, threading.Event()
+        _llm_cfg(tmp_path, max_context_tokens=32768), transcript, None, threading.Event()
     )
 
     calls = client.chat.completions.calls

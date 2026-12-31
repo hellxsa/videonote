@@ -48,7 +48,10 @@ def _db_llm_config() -> LLMConfig | None:
         if row is None or not (row.base_url and row.api_key and row.model):
             return None
         return LLMConfig(
-            base_url=row.base_url, api_key=row.api_key, model=row.model
+            base_url=row.base_url,
+            api_key=row.api_key,
+            model=row.model,
+            max_context_tokens=row.max_context_tokens or 131072,
         )
     except Exception:
         logger.warning(
