@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import and_, case, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from backend.app import queue
@@ -148,6 +148,49 @@ def _quota_today():
     at the server's midnight — documented deferral, not a bug.
     """
     return date.today()
+
+
+# Statuses that count toward the per-user concurrent-job cap. Mirrors
+# backend/workers/sweeper.ACTIVE_STATUSES (the web process deliberately
+# does not import the worker package). Terminal statuses — DONE/FAILED/
+# CANCELLED — do not count: the cap is about work in flight, not history.
+ACTIVE_JOB_STATUSES = (
+    JobStatus.PENDING,
+    JobStatus.DOWNLOADING,
+    JobStatus.TRANSCRIBING,
+    JobStatus.ANALYZING_FRAMES,
+    JobStatus.GENERATING_NOTE,
+    JobStatus.GENERATING_PPT,
+)
+
+
+def check_concurrent_cap(session: Session, user: User) -> None:
+    """Enforce settings.max_concurrent_jobs_per_user at job creation.
+
+    Counts the user's jobs in ACTIVE_JOB_STATUSES; at the cap -> 429
+    too_many_active_jobs (429, not 403: the condition clears on its own as
+    jobs finish or are cancelled, so this is a "slow down" signal, not a
+    policy verdict). Applied to the retry path too: retry re-enters an
+    active status, so letting it bypass the cap would let a user hold more
+    concurrent jobs than the limit allows.
+    """
+    cap = settings.max_concurrent_jobs_per_user
+    active = session.scalar(
+        select(func.count())
+        .select_from(Job)
+        .where(Job.user_id == user.id, Job.status.in_(ACTIVE_JOB_STATUSES))
+    )
+    if active >= cap:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "too_many_active_jobs",
+                "message": (
+                    f"You already have {active} job(s) running (limit {cap}). "
+                    "Wait for one to finish or cancel it before creating more."
+                ),
+            },
+        )
 
 
 def consume_quota(session: Session, user: User) -> None:
@@ -291,6 +334,7 @@ def create_url_job(
     body: UrlJobRequest, user: CurrentUser, session: DbSession
 ) -> dict:
     sanitized_url, platform = sanitize_url(body.url)
+    check_concurrent_cap(session, user)
     consume_quota(session, user)
 
     job = Job(
@@ -588,6 +632,9 @@ def retry_job(job_id: str, user: CurrentUser, session: DbSession) -> dict:
                 "message": f"Only failed jobs can be retried (job is '{job.status.value}').",
             },
         )
+    # Retry re-enters an active status: hold the same cap as creation so a
+    # user cannot stack more concurrent jobs than the limit allows.
+    check_concurrent_cap(session, user)
     job.set_status(JobStatus.PENDING, "Retried by user")
     session.flush()
     try:
@@ -633,6 +680,7 @@ async def create_upload_job(
                 ),
             },
     )
+    check_concurrent_cap(session, user)
     consume_quota(session, user)
 
     job = Job(user_id=user.id, source_type=SourceType.UPLOAD, source_ref=filename)
