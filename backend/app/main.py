@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
-from backend.app import auth, jobs, limits, sse
+from backend.app import auth, costs, jobs, limits, sse
 
 
 def create_app() -> FastAPI:
@@ -24,6 +24,9 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(jobs.router)
     app.include_router(sse.router)
+    # WP-9: internal cost-stats surface (JSON only; disabled unless
+    # VNS_ADMIN_TOKEN is set — then 404 otherwise).
+    app.include_router(costs.router)
     return app
 
 

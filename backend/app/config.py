@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     # config survive; only per-job artifacts expire).
     artifact_ttl_days: int = 30
 
+    # Internal admin surface (GET /api/admin/stats, backend/app/costs.py).
+    # Empty -> the endpoint 404s (disabled). Set VNS_ADMIN_TOKEN to enable;
+    # the secret is never logged and never returned in a response body.
+    admin_token: str = Field(default="", repr=False)
+
     # MVP platform whitelist (plan section 1). Anything else gets a clear 422.
     # Douyin/Xiaohongshu/Kuaishou need login state and are out of scope for a
     # public site.
