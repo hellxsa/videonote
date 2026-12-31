@@ -61,6 +61,31 @@ CANCEL_POLL_INTERVAL_S = 5.0
 # "platform_unsupported" lands in jobs.error_code unchanged.
 DEFAULT_ERROR_CODE = "worker_error"
 
+# WP-9 friendly mapping for known engine/vendored failures: the raw
+# exception detail stays in jobs.error_detail, while the job gets a stable
+# error_code and a human-facing message (Chinese — the plan's single
+# language UI) in status_message instead of a raw stack line.
+YOUTUBE_BOT_CHECK_MARKER = "Sign in to confirm"
+YOUTUBE_BOT_CHECK_MESSAGE = "YouTube 要求登录验证，暂时无法下载；请稍后重试或改用其他视频"
+
+
+def _friendly_failure(exc: BaseException) -> tuple[str, str] | None:
+    """(error_code, human_message) for known failures, else None.
+
+    yt-dlp's YouTube bot-check surfaces as a vendored DownloadError whose
+    message contains "Sign in to confirm you're not a robot" — usually at
+    the metadata pass, so it propagates through fetch_url unchanged (the
+    vendored ytdlp_retry re-raises business errors immediately). Matched
+    by class name + marker so the runner never imports yt_dlp directly.
+
+    Only consulted for exceptions WITHOUT a stable ``code`` attribute: a
+    coded engine error (engine/errors.py) always keeps its own code — the
+    heuristic never shadows the engine's public contract.
+    """
+    if type(exc).__name__ == "DownloadError" and YOUTUBE_BOT_CHECK_MARKER in str(exc):
+        return "youtube_bot_check", YOUTUBE_BOT_CHECK_MESSAGE
+    return None
+
 
 @dataclass(frozen=True)
 class Stage:
@@ -169,10 +194,19 @@ def _mark_failed(job_id: str, stage_name: str, exc: BaseException) -> None:
         if job is None or job.status in TERMINAL_STATUSES:
             # The API may have cancelled concurrently: CANCELLED is the truth.
             return
-        code = getattr(exc, "code", None) or DEFAULT_ERROR_CODE
         detail = f"{type(exc).__name__}: {exc}"[:512]
+        code = getattr(exc, "code", None)
+        if code is None:
+            friendly = _friendly_failure(exc)
+            if friendly is not None:
+                code, status_message = friendly
+            else:
+                code = DEFAULT_ERROR_CODE
+                status_message = f"stage '{stage_name}' failed: {detail}"
+        else:
+            status_message = f"stage '{stage_name}' failed: {detail}"
         try:
-            job.set_status(JobStatus.FAILED, f"stage '{stage_name}' failed: {detail}")
+            job.set_status(JobStatus.FAILED, status_message)
         except TransitionError:
             logger.exception(
                 "process_job: illegal FAILED transition for job %s", job_id

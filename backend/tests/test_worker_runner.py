@@ -278,3 +278,64 @@ def test_parked_downloading_job_with_transcript_skips_asr(
     # Skip path regenerated the missing siblings and registered all three.
     assert (gen / "transcript.srt").is_file()
     assert (gen / "transcript.vtt").is_file()
+
+
+# --- WP-9 friendly error mapping -----------------------------------------
+
+
+class DownloadError(Exception):
+    """Stands in for yt_dlp.utils.DownloadError (matched by class name)."""
+
+
+def test_youtube_bot_check_maps_to_friendly_code_and_message(make_job, monkeypatch):
+    job_id = make_job()
+
+    def fn(jid, cfg, cancel_event):
+        raise DownloadError(
+            "ERROR: [youtube] x7X-AbCdEf: Sign in to confirm you're not a bot. "
+            "Use cookies to sign in."
+        )
+
+    _install_stage(monkeypatch, fn)
+    runner.process_job(job_id)
+
+    job = _get(job_id)
+    assert job.status is JobStatus.FAILED
+    assert job.error_code == "youtube_bot_check"
+    # The human message replaces the raw stack line; the raw detail survives.
+    assert job.status_message == runner.YOUTUBE_BOT_CHECK_MESSAGE
+    assert "Sign in to confirm" in job.error_detail
+    assert "DownloadError" in job.error_detail
+
+
+def test_plain_download_error_stays_worker_error(make_job, monkeypatch):
+    job_id = make_job()
+
+    def fn(jid, cfg, cancel_event):
+        raise DownloadError("HTTP error 403: forbidden")
+
+    _install_stage(monkeypatch, fn)
+    runner.process_job(job_id)
+
+    job = _get(job_id)
+    assert job.status is JobStatus.FAILED
+    assert job.error_code == "worker_error"
+    assert job.status_message.startswith("stage 'download' failed:")
+
+
+def test_engine_error_takes_precedence_over_friendly_mapping(make_job, monkeypatch):
+    """A coded engine error is not shadowed by the name/marker heuristic."""
+
+    class DownloadError(EngineError):  # noqa: F811 - intentional name clash
+        code = "platform_unsupported"
+
+    job_id = make_job()
+
+    def fn(jid, cfg, cancel_event):
+        raise DownloadError("Sign in to confirm something unrelated")
+
+    _install_stage(monkeypatch, fn)
+    runner.process_job(job_id)
+
+    job = _get(job_id)
+    assert job.error_code == "platform_unsupported"
