@@ -54,6 +54,7 @@
 
 ## 运维备忘
 
+- **一键运行：`./run.sh`**（启动全栈 + 打开浏览器；`--no-browser` / `status` / `down` / `--rebuild` 子命令见脚本头部注释）。注意：`down` 在 docker cp 补丁状态下会丢补丁；镜像重建成功后恢复安全。前端 dev server 以完全脱离方式启动（sh -c 双重 fork + exit 0 + stdio 重定向，npm 树由 launchd 收养），脚本退出不等待、不持有管道——三个坑都实测踩过，改动启动方式前先读 run.sh 内注释。
 - 栈：`docker compose up -d`（postgres/redis/backend/worker）。worker 容器同时跑 sweeper（清扫 + TTL + RQ 修剪）。
 - 配置：`.env`（gitignore）：VNS_LLM_BASE_URL/API_KEY/MODEL；compose 经 env_file 注入容器（required:false）。
 - 迁移：entrypoint 自动 `alembic upgrade head`（backend/alembic/，当前 head 7c9e2a4b1d63）。
