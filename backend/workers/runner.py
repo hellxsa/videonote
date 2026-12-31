@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from backend.app import db as db_mod
+from backend.app import queue as queue_mod
 from backend.app.config import settings
 from backend.app.models import Job, JobStatus, TransitionError
 from backend.workers.config import build_job_config
@@ -68,6 +69,18 @@ DEFAULT_ERROR_CODE = "worker_error"
 YOUTUBE_BOT_CHECK_MARKER = "Sign in to confirm"
 YOUTUBE_BOT_CHECK_MESSAGE = "YouTube 要求登录验证，暂时无法下载；请稍后重试或改用其他视频"
 
+# LLM gateway unreachable: the vendored OpenAI-compatible client raises
+# httpx's APIConnectionError straight through the note/ppt stages. Without
+# this mapping the job shows "worker_error: APIConnectionError: Connection
+# error." — cryptic for what is usually a stopped/unreachable gateway.
+LLM_CONNECTION_ERROR_TYPES = frozenset(
+    {"APIConnectionError", "ConnectError", "ConnectTimeout", "PoolTimeout"}
+)
+LLM_GATEWAY_MESSAGE = (
+    "LLM 网关服务不可达（连接失败）。请确认网关服务已启动并可访问，"
+    "然后重试本任务。"
+)
+
 
 def _friendly_failure(exc: BaseException) -> tuple[str, str] | None:
     """(error_code, human_message) for known failures, else None.
@@ -84,6 +97,8 @@ def _friendly_failure(exc: BaseException) -> tuple[str, str] | None:
     """
     if type(exc).__name__ == "DownloadError" and YOUTUBE_BOT_CHECK_MARKER in str(exc):
         return "youtube_bot_check", YOUTUBE_BOT_CHECK_MESSAGE
+    if type(exc).__name__ in LLM_CONNECTION_ERROR_TYPES:
+        return "llm_gateway_unavailable", LLM_GATEWAY_MESSAGE
     return None
 
 
@@ -300,6 +315,28 @@ def _complete_final_stage(job_id: str, stage: Stage) -> None:
         )
 
 
+def _enqueue_next_stage(job_id: str) -> None:
+    """Chain the next stage right after a successful one.
+
+    Stage transitions used to wait for the orphan sweeper's stale
+    re-enqueue (STALE_AFTER_S = 300s, SWEEP_INTERVAL_S = 60s): up to ~6 min
+    of dead time per stage, ~25 min for a full pipeline. The sweeper stays
+    the crash-recovery backstop; duplicate enqueues are harmless
+    (process_job is idempotent, and the freshly-touched row keeps the
+    sweeper's stale/in-flight checks away). The chain relies on STAGES
+    being contiguous (each stage's to_status == the next stage's
+    from_status); a Redis blip here must never fail a completed stage —
+    the sweeper reclaims the job at the next stale tick.
+    """
+    try:
+        queue_mod.enqueue("process_job", job_id)
+    except Exception:
+        logger.exception(
+            "process_job: chain enqueue failed for %s; sweeper will reclaim",
+            job_id,
+        )
+
+
 def process_job(job_id: str) -> None:
     """RQ entry point (queued as backend.workers.tasks.process_job).
 
@@ -325,6 +362,7 @@ def process_job(job_id: str) -> None:
         cfg.job_dir.mkdir(parents=True, exist_ok=True)
         stage.fn(job_id, cfg, cancel_event)
         _complete_final_stage(job_id, stage)
+        _enqueue_next_stage(job_id)
         logger.info("process_job: job %s finished stage '%s'", job_id, stage.name)
     except TaskCancelledError:
         # The API owns CANCELLED; the stage stopped cooperatively. Quiet.

@@ -191,7 +191,12 @@ class BilibiliDownloader(Downloader, ABC):
         output_path = os.path.join(output_dir, "%(id)s.%(ext)s")
 
         ydl_opts = {
-            'format': 'bv*[ext=mp4]/bestvideo+bestaudio/best',
+            # SITE-FORK (2026-12-31): 旧串 'bv*[ext=mp4]/bestvideo+bestaudio/best'
+            # 的第一候选 bv*[ext=mp4] 只匹配纯视频流，短路了 +bestaudio 候选——
+            # B 站 DASH 视频因此只下视频、无音轨，转写阶段 ffmpeg 报裸退出码 234
+            # （BV1cg2SzkEmT 实证）。显式 video+audio 组合；确无音轨的源才落到
+            # best，由转写门面的 no_audio_stream 检查给出清晰错误。
+            'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
             'outtmpl': output_path,
             'http_headers': {'Referer': 'https://www.bilibili.com'},
             'noplaylist': True,

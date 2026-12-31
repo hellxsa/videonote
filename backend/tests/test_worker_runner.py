@@ -44,6 +44,20 @@ def _install_stage(monkeypatch, fn, from_status=JobStatus.PENDING, to_status=Job
     )
 
 
+@pytest.fixture(autouse=True)
+def _chain_enqueue_calls(monkeypatch):
+    """The runner chains stages via queue.enqueue — keep tests Redis-free and
+    record the calls so chaining behaviour is assertable."""
+    calls: list[tuple] = []
+
+    def _fake_enqueue(task: str, *args, **kwargs) -> str:
+        calls.append((task, args))
+        return "stub-rq-id"
+
+    monkeypatch.setattr("backend.app.queue.enqueue", _fake_enqueue)
+    return calls
+
+
 def test_happy_path_pending_to_downloading(make_job, monkeypatch, data_dir):
     job_id = make_job()
     seen: list[tuple[str, JobConfig, threading.Event]] = []
@@ -323,6 +337,30 @@ def test_plain_download_error_stays_worker_error(make_job, monkeypatch):
     assert job.status_message.startswith("stage 'download' failed:")
 
 
+class APIConnectionError(Exception):
+    """Stands in for httpx.APIConnectionError (matched by class name)."""
+
+
+def test_llm_gateway_connection_error_maps_to_friendly_code(make_job, monkeypatch):
+    """2026-12-31: the note/ppt stages raise httpx's APIConnectionError
+    straight through when the LLM gateway is down. Without the mapping the
+    job shows a cryptic 'worker_error: APIConnectionError: Connection
+    error.'; with it, a stable code + actionable Chinese message."""
+    job_id = make_job()
+
+    def fn(jid, cfg, cancel_event):
+        raise APIConnectionError("Connection error.")
+
+    _install_stage(monkeypatch, fn)
+    runner.process_job(job_id)
+
+    job = _get(job_id)
+    assert job.status is JobStatus.FAILED
+    assert job.error_code == "llm_gateway_unavailable"
+    assert job.status_message == runner.LLM_GATEWAY_MESSAGE
+    assert "APIConnectionError" in job.error_detail
+
+
 def test_engine_error_takes_precedence_over_friendly_mapping(make_job, monkeypatch):
     """A coded engine error is not shadowed by the name/marker heuristic."""
 
@@ -339,3 +377,40 @@ def test_engine_error_takes_precedence_over_friendly_mapping(make_job, monkeypat
 
     job = _get(job_id)
     assert job.error_code == "platform_unsupported"
+
+
+def test_successful_stage_chains_next_task(
+    make_job, monkeypatch, data_dir, _chain_enqueue_calls
+):
+    """2026-12-31: a successful stage immediately enqueues the next
+    process_job — stage transitions no longer wait for the sweeper's
+    5-minute stale re-enqueue. The sweeper stays the crash-recovery
+    backstop; this is the fast path."""
+    job_id = make_job()
+    seen = []
+
+    def fn(jid, cfg, cancel_event):
+        seen.append(jid)
+
+    _install_stage(monkeypatch, fn)
+    runner.process_job(job_id)
+
+    assert seen == [job_id]
+    assert _chain_enqueue_calls == [("process_job", (job_id,))]
+
+
+def test_failed_stage_does_not_chain(
+    make_job, monkeypatch, data_dir, _chain_enqueue_calls
+):
+    """A failed stage must not enqueue: the job is FAILED (terminal), and a
+    chained task would be a no-op at best — keep the queue clean."""
+    job_id = make_job()
+
+    def fn(jid, cfg, cancel_event):
+        raise RuntimeError("boom")
+
+    _install_stage(monkeypatch, fn)
+    runner.process_job(job_id)
+
+    assert _get(job_id).status is JobStatus.FAILED
+    assert _chain_enqueue_calls == []

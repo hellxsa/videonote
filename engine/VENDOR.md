@@ -60,7 +60,8 @@
 | `downloaders/youtube_downloader.py` | ① 删除 `CookieConfigManager`（读 `VIDEONOTE_CONFIG_DIR/downloader.json`）与 `cookiesfrombrowser` 浏览器登录态路径（服务端无本机浏览器会话）→ 构造参数 `cookie/proxy/user_agent/ejs`。② `_apply_proxy` 删除 `ProxyConfigManager` → `proxy` 参数。③ `_apply_browser_headers` 删除 `VIDEONOTE_YTDLP_UA` env → `user_agent` 参数。④ `_ejs_enabled` 删除 `VIDEONOTE_YTDLP_EJS` env → `_apply_js_challenge(opts, enabled)` 参数（构造参数 `ejs`，默认开）。⑤ `download_subtitles` 把 `self._proxy` 传给 `YouTubeSubtitleFetcher`。⑥ SITE-FORK（2026-12-29，WP-3 集成）：`_apply_js_challenge` 移除强制 `js_runtimes={'node':{}}`——上游因 uvx 隔离环境 node 自动检测不可靠而强制 node；站点 worker 容器显式安装 deno，容器内 yt-dlp 自动检测已实测有效（裸提取 25 formats 无警告），改为不指定 runtime 交给自动检测；`remote_components` 收敛到 `_YDL_EJS_COMPONENTS` 常量（generic 导入复用）。 |
 | `downloaders/youtube_subtitle.py` | `YouTubeSubtitleFetcher.__init__` 删除 `ProxyConfigManager` → `proxy` 参数。 |
 | `downloaders/bilibili_subtitle.py` | `BilibiliSubtitleFetcher.__init__` 删除 `CookieConfigManager` → `cookie` 参数（MVP 公开视频可为空；AI 字幕需 SESSDATA，缺省降级 ASR）。 |
-| `downloaders/bilibili_downloader.py` | ① 删除 `CookieConfigManager` → 构造参数 `cookie`。② `download_subtitles` 的 cookie 检查改读 `self._cookie`，`BilibiliSubtitleFetcher` 传 cookie。③ `download()/download_video()` 的 `get_data_dir()/cache_data` 兜底改 raise。 |
+| `downloaders/bilibili_downloader.py` | ① 删除 `CookieConfigManager` → 构造参数 `cookie`。② `download_subtitles` 的 cookie 检查改读 `self._cookie`，`BilibiliSubtitleFetcher` 传 cookie。③ `download()/download_video()` 的 `get_data_dir()/cache_data` 兜底改 raise。④ SITE-FORK（2026-12-31）：`download_video` 的 ydl_opts `format` 由 `bv*[ext=mp4]/bestvideo+bestaudio/best` 改为 `bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best`——旧串第一候选 `bv*[ext=mp4]` 只匹配纯视频流并短路 `+bestaudio` 候选，B 站 DASH 下载因此无音轨，转写阶段 ffmpeg 报裸退出码 234（实证：job 5d9be84e / BV1cg2SzkEmT）。回归钉：`backend/tests/test_worker_download.py::test_bilibili_video_format_requests_audio`。 |
+| `downloaders/common.py` | SITE-FORK（2026-12-31）：`run_ffmpeg_cancellable` 的 stderr 由 DEVNULL 改为捕获到临时文件，失败/超时错误信息携带 stderr 末尾片段（`_ffmpeg_stderr_tail`）。旧行为下 ffmpeg 的真实错误全部丢失——一次无声视频转换失败只剩裸退出码 234，无从排查。显式传入文件句柄/fd 的调用方不受影响；PIPE/DEVNULL/缺省一律捕获（文件捕获无管道死锁风险，函数仍从不读管道）。回归钉：`backend/tests/test_ffmpeg_stderr_capture.py`。 |
 | `downloaders/generic_downloader.py` | 删除 `CookieConfigManager`（generic 槽位 cookie）与 `_get_cookie` 惰性读 → 构造参数 `cookie/proxy`；`get_data_dir()` 兜底改 raise。SITE-FORK（2026-12-29）：两处 ydl_opts 增加 `remote_components=_YDL_EJS_COMPONENTS`（自 youtube_downloader 导入）——yt-dlp >=2026.12 默认不下载 EJS challenge solver，不启用则即使镜像内有 deno 也会 "challenge solving failed"。 |
 | `downloaders/local_downloader.py` | ① **CUT** `video_helper.save_cover_to_static`（封面拷全局 static 目录：读 `VIDEONOTE_DATA_DIR`/兜底 CWD，返回 Web 前端 `file://` URI）——站点无 static 约定：封面落 `output_dir/covers/`，`cover_url` 给本地路径。② `extract_cover/convert_to_mp3` 的 `get_data_dir()` 兜底改 raise（必须显式目录）。 |
 | `downloaders/partial.py` | ① **CUT** `_short_media()`（xiaohongshu/douyin/kuaishou 登录受限平台分支，含对三个被排除下载器的延迟 import）。② `resolve_media` 删除 `ProxyConfigManager` 延迟 import → `proxy` 参数；删除 xhs/douyin/ks 平台分支。③ `import av` 保持延迟（站点未锁 PyAV 业务依赖；仅区间读取功能用到，见「缺失依赖」）。 |
@@ -68,7 +69,7 @@
 
 ### 保持原样（无全局状态，仅 import 重命名）
 
-`downloaders/common.py`、`downloaders/share_cache.py`、
+`downloaders/share_cache.py`、
 `downloaders/bilibili_dm_patch.py`（注意：import 期对 yt-dlp `BilibiliBaseIE`
 打 dm_img  monkey-patch——纯内存操作，不触 env/文件/网络，保留上游行为）、
 `downloaders/bilibili_segment.py`、`transcriber/base.py`、

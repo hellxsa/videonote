@@ -195,3 +195,26 @@ def test_missing_upload_file_is_not_path_traversal(make_job, monkeypatch, data_d
     job_id = make_job(source_type=SourceType.UPLOAD, source_ref="../../etc/passwd")
     with pytest.raises(UploadFileMissingError):
         stage_download(job_id, _cfg(job_id, data_dir), threading.Event())
+
+
+def test_bilibili_video_format_requests_audio():
+    """Regression pin (2026-12-31): the old video selector
+    ``bv*[ext=mp4]/bestvideo+bestaudio/best`` matched VIDEO-ONLY formats in
+    its first alternative and short-circuited the ``+bestaudio`` branch —
+    B站 DASH downloads came back without an audio stream and transcription
+    died at ffmpeg with a bare exit code (live proof: job 5d9be84e,
+    BV1cg2SzkEmT). The corrected selector must request an explicit
+    video+audio pair; a live retry of that job is the functional proof.
+    """
+    from pathlib import Path
+
+    from engine.vendor.downloaders import bilibili_downloader
+
+    src = Path(bilibili_downloader.__file__).read_text(encoding="utf-8")
+    assert (
+        "'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best'"
+        in src
+    )
+    # Match the real opts line only — the SITE-FORK comment quotes the old
+    # selector as documentation, so a bare substring check would false-positive.
+    assert "'format': 'bv*" not in src

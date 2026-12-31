@@ -62,6 +62,17 @@ class LLMEmptyContentError(NoteError):
     code = "llm_empty_content"
 
 
+class NoAudioStreamError(EngineError):
+    """The media has no audio stream — ASR cannot run on it.
+
+    Stable code: ``no_audio_stream``. Typically a silent upload or a
+    video-only platform download; the runner records the clean failure
+    with a human-readable message instead of a bare ffmpeg exit code.
+    """
+
+    code = "no_audio_stream"
+
+
 class NoteMissingError(NoteError):
     """The ppt stage needs ``gen/note.md`` but it is missing or empty.
 

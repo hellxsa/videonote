@@ -23,12 +23,13 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 import threading
 from pathlib import Path
 
 from engine.config import JobConfig
 from engine.download import DownloadResult
-from engine.errors import EngineConfigError
+from engine.errors import EngineConfigError, NoAudioStreamError
 from engine.export.json import to_json
 from engine.export.srt import to_srt
 from engine.export.vtt import to_vtt
@@ -126,6 +127,28 @@ def _build_groq(cfg: JobConfig):
     )
 
 
+def _has_audio_stream(media_path: str) -> bool:
+    """ffprobe: 文件是否含至少一条音频流。
+
+    SITE 修复（2026-12-31）：无声/仅视频源的媒体在旧路径下直到 ffmpeg 转换
+    才失败，且只留裸退出码。ASR 前显式探测，给出稳定错误码 no_audio_stream
+    与人类可读信息。探测本身失败不拒转写——让下游 ffmpeg 暴露真实错误。
+    """
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=codec_type", "-of", "csv=p=0", media_path],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    if proc.returncode != 0:
+        # ffprobe 无法解析（文件不存在/损坏/非媒体）——不据此判定无音轨，
+        # 让下游 ffmpeg/转写器暴露真实错误（契约测试用假路径即此情形）。
+        return True
+    return bool(proc.stdout.strip())
+
+
 def transcribe(
     cfg: JobConfig,
     source,
@@ -142,6 +165,11 @@ def transcribe(
             logger.info("字幕 sidecar 不可用，走 ASR: %s", subtitles_path)
 
     if result is None:
+        if not _has_audio_stream(media_path):
+            logger.warning("媒体无音频流，无法 ASR: %s", media_path)
+            raise NoAudioStreamError(
+                "该媒体没有音轨（视频可能本身无声，或下载不完整），无法转写。"
+            )
         if cfg.transcriber == "groq":
             transcriber = _build_groq(cfg)
             try:

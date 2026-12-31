@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -40,13 +41,29 @@ def ytdlp_cancel_hook(cancel_event: Optional[threading.Event]) -> Callable[[dict
     return _hook
 
 
+def _ffmpeg_stderr_tail(path: Optional[str], limit: int = 400) -> str:
+    """Captured stderr 的末尾片段，供失败信息携带。best-effort，绝不抛错。"""
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit * 4))
+            data = f.read().decode("utf-8", errors="replace")
+        data = data.strip()
+        return f"：{data[-limit:]}" if data else ""
+    except OSError:
+        return ""
+
+
 def run_ffmpeg_cancellable(
     command: list,
     *,
     cancel_event: Optional[threading.Event] = None,
     timeout: float = 600,
     stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
+    stderr=None,
     output_path: Optional[str] = None,
     require_nonzero: bool = False,
 ) -> None:
@@ -55,14 +72,12 @@ def run_ffmpeg_cancellable(
     ``subprocess.run(timeout=600)`` 在 cancel 后仍会占满 worker 最多 10 分钟。
     改为 Popen + 0.2s poll：事件置位即 terminate，超时 kill。
 
-    **不要传 `subprocess.PIPE`**：本函数只 ``poll()``、**从不读取管道**。ffmpeg
-    转码时会持续往 stderr 写进度，管道缓冲写满后 ffmpeg 阻塞在 write、本函数在
-    poll 上死等 —— 症状是「进程活着、CPU 不增长、永不返回」，极易被误判成别的问题。
-    ``local_downloader`` 的 `convert_to_mp3` / `extract_cover` 曾踩此坑（本地视频
-    必现；平台视频走「下载音频」不经转码，所以问题长期未暴露）。
-
-    传 PIPE 在此就地降级为 DEVNULL 并记 warning：本函数既然从不读，PIPE 就没有
-    任何合法语义，收口在这里可避免后续调用点再次误用。
+    **stderr 收口（SITE-FORK 2026-12-31）**：默认（None）、PIPE、DEVNULL 一律
+    捕获到临时文件，失败/超时错误信息携带 stderr 末尾。旧行为 stderr 进
+    DEVNULL：一次 B 站无声视频（无音频流）转换失败只留下裸退出码 234，
+    没有任何 ffmpeg 错误信息，排查无从下手。本函数只 ``poll()``、**从不读管道**
+    ——直接传 PIPE 会因缓冲写满让 ffmpeg 阻塞在 write 而死锁，文件捕获无此问题。
+    显式传入文件句柄/fd 的调用方不受影响。
     """
     if stdout == subprocess.PIPE:
         logger.warning(
@@ -70,19 +85,25 @@ def run_ffmpeg_cancellable(
             "（否则 ffmpeg 写满管道缓冲会死锁）"
         )
         stdout = subprocess.DEVNULL
-    if stderr == subprocess.PIPE:
-        logger.warning(
-            "run_ffmpeg_cancellable 不读管道：stderr=PIPE 已降级为 DEVNULL"
-            "（否则 ffmpeg 写满管道缓冲会死锁）"
-        )
-        stderr = subprocess.DEVNULL
+
+    capture_stderr = stderr is None or stderr in (subprocess.PIPE, subprocess.DEVNULL)
+    err_path: Optional[str] = None
+    err_fh = None
+    if capture_stderr:
+        fd, err_path = tempfile.mkstemp(prefix="videonote-ffmpeg-", suffix=".err")
+        os.close(fd)
+        err_fh = open(err_path, "wb")
+    stderr_target = err_fh if capture_stderr else stderr
+
     check_cancel(cancel_event)
     try:
         # stdin 显式 DEVNULL：默认会继承父进程 stdin，而 MCP 的 stdin 是 JSON-RPC
         # 管道 —— ffmpeg 在「已输出完整结果、准备退出」时仍可能去触碰继承来的句柄而
         # 长时间不返回（实测：输出文件已完整有效，进程却再卡数分钟）。ffmpeg 自己也
         # 推荐非交互场景用 -nostdin；这里从 API 层收口，免得每个调用点各写一遍。
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+        proc = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr_target
+        )
     except OSError as exc:
         raise RuntimeError("启动 ffmpeg 失败") from exc
     deadline = time.monotonic() + timeout
@@ -95,39 +116,51 @@ def run_ffmpeg_cancellable(
         except OSError:
             pass
 
-    while proc.poll() is None:
-        if cancel_event is not None and cancel_event.is_set():
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                _remove_partial_output()
+                raise TaskCancelledError("任务已取消")
+            if time.monotonic() > deadline:
                 proc.kill()
                 proc.wait()
-            _remove_partial_output()
-            raise TaskCancelledError("任务已取消")
-        if time.monotonic() > deadline:
-            proc.kill()
-            proc.wait()
-            raise RuntimeError("ffmpeg 转换超时")
-        if cancel_event is not None and cancel_event.wait(0.2):
-            proc.terminate()
+                raise RuntimeError(f"ffmpeg 转换超时{_ffmpeg_stderr_tail(err_path)}")
+            if cancel_event is not None and cancel_event.wait(0.2):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                _remove_partial_output()
+                raise TaskCancelledError("任务已取消")
+            elif cancel_event is None:
+                time.sleep(0.2)
+        check_cancel(cancel_event)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg 转换失败（退出码 {proc.returncode}）"
+                f"{_ffmpeg_stderr_tail(err_path)}"
+            )
+        if output_path is not None:
+            if not os.path.exists(output_path):
+                raise RuntimeError(f"ffmpeg 未写出文件: {output_path}")
+            if require_nonzero and os.path.getsize(output_path) <= 0:
+                raise RuntimeError(f"ffmpeg 未写出有效文件: {output_path}")
+    finally:
+        if err_fh is not None:
+            err_fh.close()
+        if err_path:
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            _remove_partial_output()
-            raise TaskCancelledError("任务已取消")
-        elif cancel_event is None:
-            time.sleep(0.2)
-    check_cancel(cancel_event)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg 转换失败（退出码 {proc.returncode}）")
-    if output_path is not None:
-        if not os.path.exists(output_path):
-            raise RuntimeError(f"ffmpeg 未写出文件: {output_path}")
-        if require_nonzero and os.path.getsize(output_path) <= 0:
-            raise RuntimeError(f"ffmpeg 未写出有效文件: {output_path}")
+                os.unlink(err_path)
+            except OSError:
+                pass
 
 
 def public_get_retry(
