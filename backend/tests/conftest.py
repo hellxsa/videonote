@@ -42,6 +42,9 @@ def client(db_engine):
     """TestClient whose app reads the same SQLite DB the session fixture uses."""
     original = db_mod.SessionLocal
     db_mod.SessionLocal = sessionmaker(bind=db_engine, expire_on_commit=False)
+    # The rate-limit window store is per-process and outlives a test; reset
+    # it so one test's burst cannot 429 the next test's requests.
+    app.state.rate_limiter.reset()
     try:
         with TestClient(app) as c:
             yield c

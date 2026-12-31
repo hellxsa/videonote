@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 2 * 1024 * 1024 * 1024
     max_concurrent_jobs_per_user: int = 2
 
+    # Rate limiting (backend/app/limits.py): in-memory sliding window,
+    # per-process only. A multi-worker deployment needs Redis-backed
+    # limiting — out of MVP scope (documented in limits.py).
+    rate_limit_api_per_min: int = 120
+    rate_limit_auth_per_min: int = 10
+
     # MVP platform whitelist (plan section 1). Anything else gets a clear 422.
     # Douyin/Xiaohongshu/Kuaishou need login state and are out of scope for a
     # public site.

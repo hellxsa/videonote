@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
-from backend.app import auth, jobs, sse
+from backend.app import auth, jobs, limits, sse
 
 
 def create_app() -> FastAPI:
@@ -16,6 +16,10 @@ def create_app() -> FastAPI:
     @app.get("/healthz", tags=["meta"])
     def healthz() -> dict[str, str]:
         return {"status": "ok", "version": app.version}
+
+    # WP-9: in-memory sliding-window rate limiting (per-user /api/*,
+    # per-IP /api/auth/*). Single-process only — see limits.py.
+    limits.install_rate_limit(app)
 
     app.include_router(auth.router)
     app.include_router(jobs.router)
