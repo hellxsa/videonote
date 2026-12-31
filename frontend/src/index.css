@@ -1,1 +1,11 @@
 @import "tailwindcss";
+
+/* Dark app shell: avoid a white flash before React paints, and keep native
+   scrollbars/controls in the dark scheme. */
+html {
+  color-scheme: dark;
+}
+
+body {
+  background-color: #020617; /* slate-950 */
+}
