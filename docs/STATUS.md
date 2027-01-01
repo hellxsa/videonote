@@ -54,6 +54,7 @@
 
 ## 运维备忘
 
+- **视觉图文配合（2027-01-01 起）**：网关模型实测带视觉（红/蓝测试图验证通过），笔记与 PPT 阶段开始「看图做图文配合」——① 笔记：每个分块的提示词附带该时间段 ±60s 内的关键帧图片（每块上限 12 张、640px 压缩、嵌入缓存防 chunker 估算调用重复跑 ffmpeg），模型在画面与章节相关的章节后输出 `{frame:MM:SS}` 标记，`_illustrate_note` 把标记解析成内嵌图（有标记=内容驱动排版，无标记=退回机械封面+图集）；② PPT：候选帧（≤16 张）随首次调用与校验重试一起附上，提示词要求按画面内容选图（不再盲选时间戳）。③ 降级契约：网关若拒绝图片输入（400/415/422+关键词），choke point 剥离图片纯文本重试一次、本任务后续不再附图——任务永不因网关无视觉而失败。开关：`VNS_LLM_VISION`（默认开）→ `LLMConfig.vision`。测试：`backend/tests/test_llm_vision.py`（16 个）。
 - **存储清理（2027-01-01 起）**：worker sweeper 每小时维护门控做两件事——① TTL 清理：删除 `created_at` 超过 `VNS_ARTIFACT_TTL_DAYS`（**生产设为 3 天**，代码默认 30）的任务（DB 行 + /data/jobs/<id> 目录，models/config 永不碰）；② **孤儿目录清扫**（`cleanup.sweep_orphan_job_dirs`）：删除无 DB 行、32 位 hex 命名、mtime 超过 1 小时的 /data/jobs/<id> 目录（防创建竞态；TTL 按行删，这种目录会永久泄漏）。生产 TTL=3 的落地方式（不重建容器）：`.env` 写入容器内 `/app/.env`（pydantic env_file 读取）+ `docker compose restart worker`；仓库 .env 也加了同名变量，未来 recreate 后依然生效。增速基线：~270MB/天（90 任务/3 天/824MB）。
 - **图文笔记（2027-01-01 起）**：note 生成后处理注入关键帧——H1 后封面图 + 末尾「关键帧图集」；帧缩至 640px 宽、base64 内嵌（自包含：应用直接渲染、导出 .md 图片不丢）；超过 24 帧均匀抽采样（首尾必含）；嵌入失败优雅降级纯文本，笔记生成绝不因插图失败。参数在 `engine/notes.py:EMBED_FRAME_*`。⚠ slides 阶段输入是 note.md 单次调用——`slides._load_note_text` 必须剥掉 data: URI（否则 base64 撑爆网关上下文，2027-01-01 已踩：545k tokens > 512k）。
 - **LLM 上下文 128k（2026-12-31 起）**：上下文窗口是网关属性，存 `llm_gateway_config.max_context_tokens`（默认 131072，/settings 页可改，4096–2000000 夹取）。note 阶段分块预算 = 上下文 − 32768 余量（128k → ~96k/块，长视频单次调用吞下），下限 12000（vendored 基线）。输出预算同步上调：DEFAULT 16384 / 重试 32768（reasoning 模型余量）。slides 是单次无分块调用（输入为笔记 markdown），不受分块预算影响。
