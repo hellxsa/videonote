@@ -62,7 +62,7 @@
 - **任务超时预算（2026-12-31 起）**：RQ 默认 180s 会杀掉长视频转写（CPU whisper RTF~0.5）。所有 process_job 入队点（API 创建/重试/上传、sweeper、runner 链式）统一走 `queue.enqueue_process_job(job_id, status)`，按「该状态启动的阶段」给预算：download 600s / **transcribe 7200s** / frames 900s / note 3600s / ppt 3600s。rq 按 per-job `job.timeout` 执行（worker/base.py），**改预算不需要重启/重建容器**；预算表在 `backend/app/queue.py:STATUS_STAGE_TIMEOUTS`，测试钉住每个 ACTIVE 状态都有显式预算。
 - **LLM 网关界面配置（2026-12-31 起）**：`/settings` 页（导航「设置」按钮）可改 base URL / API key / model，存 DB、优先于 .env、**下一个任务即生效无需重启**。key 只写不读（界面显示掩码，留空=保持不变）。任何登录用户可改（本地网络 MVP 取舍；管理员令牌门是后续项）。⚠ **容器启动脚本会跑 alembic——迁移文件必须 docker cp 到每个容器（backend 和 worker 都要），否则下次启动报 "Can't locate revision" 崩掉**（worker 已踩过一次）。
 - **重试语义（2026-12-31 起）**：下载阶段的「媒体已存在则跳过」带充分性校验——ffprobe 可解析 且（有音轨 或 有字幕 sidecar）才跳过；视频-only 无 sidecar 或不可解析的旧文件会被重新下载（修复：B 站格式串 bug 产生的无音轨旧文件让重试永远卡在 no_audio_stream）。
-- **一键运行：`./run.sh`**（启动全栈 + 打开浏览器；`--no-browser` / `status` / `down` / `--rebuild` 子命令见脚本头部注释）。注意：`down` 在 docker cp 补丁状态下会丢补丁；镜像重建成功后恢复安全。前端 dev server 以完全脱离方式启动（sh -c 双重 fork + exit 0 + stdio 重定向，npm 树由 launchd 收养），脚本退出不等待、不持有管道——三个坑都实测踩过，改动启动方式前先读 run.sh 内注释。
+- **一键运行：`./run.sh`**（启动全栈 + 打开浏览器；`--no-browser` / `status` / `down` / `--rebuild` 子命令见脚本头部注释）。**一键关闭：`./stop.sh`**（前端 dev server + `docker compose stop`——用 stop 不用 down：容器保留，可写层里的 docker-cp 补丁与卷数据完好；重启走 run.sh）。注意：`down` 在 docker cp 补丁状态下会丢补丁；镜像重建成功后恢复安全。前端 dev server 以完全脱离方式启动（sh -c 双重 fork + exit 0 + stdio 重定向，npm 树由 launchd 收养），脚本退出不等待、不持有管道——三个坑都实测踩过，改动启动方式前先读 run.sh 内注释。
 - 栈：`docker compose up -d`（postgres/redis/backend/worker）。worker 容器同时跑 sweeper（清扫 + TTL + RQ 修剪）。
 - 配置：`.env`（gitignore）：VNS_LLM_BASE_URL/API_KEY/MODEL；compose 经 env_file 注入容器（required:false）。
 - 迁移：entrypoint 自动 `alembic upgrade head`（backend/alembic/，当前 head b7c2e4a6f918）。
