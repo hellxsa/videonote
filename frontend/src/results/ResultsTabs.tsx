@@ -98,7 +98,7 @@ export function ResultsTabs({ job }: { job: Job }) {
           <TranscriptTab job={job} transcript={transcript} artifacts={artifacts} hasVideo={hasVideo} />
         )}
         {tab === "frames" && <FramesTab job={job} frames={frames} />}
-        {tab === "note" && <NoteTab note={note} />}
+        {tab === "note" && <NoteTab note={note} title={job.title || job.source_ref} />}
         {tab === "ppt" && <PptTab pptx={pptx} />}
       </div>
     </section>

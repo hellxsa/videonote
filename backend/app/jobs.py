@@ -6,6 +6,7 @@ ASR or LLM work ever happens in this module (docs/CONTRACTS.md).
 from __future__ import annotations
 
 import mimetypes
+import re
 import shutil
 from datetime import date
 from pathlib import Path
@@ -438,6 +439,19 @@ def list_artifacts(job_id: str, user: CurrentUser, session: DbSession) -> dict:
     }
 
 
+_UNSAFE_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def _note_download_filename(title: str | None) -> str:
+    """Self-describing .md download name from the job title (2027-01-01).
+
+    Non-ASCII is safe here: Starlette percent-encodes the filename into an
+    RFC 5987 ``filename*=utf-8''`` disposition (verified on 1.11.2).
+    """
+    stem = _UNSAFE_FILENAME_CHARS.sub("_", (title or "").strip()).strip(" ._")[:120]
+    return f"{stem or 'note'}.md"
+
+
 @router.get("/{job_id}/artifacts/{kind}/content")
 def artifact_content(job_id: str, kind: ArtifactKind, user: CurrentUser, session: DbSession):
     job = _get_owned_job(session, job_id, user)
@@ -476,6 +490,16 @@ def artifact_content(job_id: str, kind: ArtifactKind, user: CurrentUser, session
         # The deck is a download artifact: force an attachment disposition
         # instead of letting browsers try to render it inline.
         return FileResponse(resolved, media_type=artifact.mime, filename=resolved.name)
+    if kind is ArtifactKind.NOTE_MD:
+        # 2027-01-01 (user request): notes export as .md documents —
+        # attachment disposition with the job title as the filename, so the
+        # downloaded file is self-describing. fetch() consumers (the note tab)
+        # read the body regardless of the disposition.
+        return FileResponse(
+            resolved,
+            media_type=artifact.mime,
+            filename=_note_download_filename(job.title),
+        )
     return FileResponse(resolved, media_type=artifact.mime)
 
 
