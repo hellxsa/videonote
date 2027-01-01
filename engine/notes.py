@@ -48,9 +48,13 @@ stays quiet (the API owns CANCELLED).
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import os
 import re
+import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -265,6 +269,116 @@ def _ensure_timeline_section(markdown: str, frames_meta: dict | None) -> str:
     return markdown.rstrip() + "\n\n" + section
 
 
+# --- illustrated notes (2027-01-01, user request: 图文 not 纯文字) -----------
+#
+# Keyframes are embedded as base64 data URIs so note.md is SELF-CONTAINED:
+# the app renders it directly (react-markdown, no URL rewriting) and the
+# exported .md keeps its images anywhere. Frames are downscaled to
+# EMBED_FRAME_WIDTH and the count is capped by even subsample — a 56-frame
+# job would otherwise add ~8MB of 1080p JPEGs to the note.
+#
+# Best-effort by contract: a missing frame or an ffmpeg failure skips that
+# image; with no usable frames the markdown passes through untouched. Note
+# generation must never fail because of illustration.
+
+EMBED_FRAME_WIDTH = 640
+EMBED_FRAME_JPEG_Q = 5
+EMBED_FRAME_CAP = 24
+_GALLERY_HEADING = "## 关键帧图集"
+_FRAME_FILENAME_RE = re.compile(r"frame_(\d+)_(\d+)\.jpe?g$", re.IGNORECASE)
+
+
+def _select_embed_frames(paths: list[str], cap: int = EMBED_FRAME_CAP) -> list[str]:
+    """Evenly subsample frame paths down to the embed cap (temporal spread).
+
+    Linear interpolation over the index range: the first AND last frames are
+    always kept; near-duplicate picks (possible when cap is close to the
+    count) are dropped.
+    """
+    if len(paths) <= cap:
+        return list(paths)
+    last = len(paths) - 1
+    seen: set[int] = set()
+    out: list[str] = []
+    for i in range(cap):
+        idx = round(i * last / (cap - 1))
+        if idx not in seen:
+            seen.add(idx)
+            out.append(paths[idx])
+    return out
+
+
+def _frame_timestamp_label(path: str) -> str:
+    """MM:SS from the frames-stage filename (frame_MM_SS.jpg); "" if unparseable."""
+    m = _FRAME_FILENAME_RE.search(path)
+    if not m:
+        return ""
+    return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+
+
+def _embed_frame_data_uri(src: str) -> str | None:
+    """Downscale one frame and return its base64 data URI (None on failure)."""
+    fd, tmp = tempfile.mkstemp(prefix="vns-embed-", suffix=".jpg")
+    os.close(fd)
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-i", src,
+             "-vf", f"scale={EMBED_FRAME_WIDTH}:-2",
+             "-q:v", str(EMBED_FRAME_JPEG_Q), tmp],
+            capture_output=True, timeout=60,
+        )
+        if proc.returncode != 0:
+            return None
+        data = Path(tmp).read_bytes()
+        if not data:
+            return None
+        return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _illustrate_note(markdown: str, frames_meta: dict | None) -> str:
+    """Embed keyframes: a cover image after the H1, a 关键帧图集 gallery at
+    the end. Passes the markdown through untouched when no frame is usable.
+    """
+    frames = frames_meta.get("frames") if frames_meta else None
+    if not isinstance(frames, list) or not frames:
+        return markdown
+    paths = [str(p) for p in frames if isinstance(p, str) and p]
+    if not paths:
+        return markdown
+
+    entries: list[tuple[str, str]] = []
+    for p in _select_embed_frames(paths):
+        uri = _embed_frame_data_uri(p)
+        if uri:
+            entries.append((_frame_timestamp_label(p), uri))
+    if not entries:
+        logger.warning("illustrated note: no embeddable frames; keeping text-only")
+        return markdown
+
+    # Cover: the first embedded frame, right after the H1 title line.
+    lines = markdown.split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("# "):
+            lines.insert(i + 1, f"\n![封面]({entries[0][1]})")
+            break
+    markdown = "\n".join(lines)
+
+    # Gallery at the end: timestamp caption + image per frame.
+    gallery: list[str] = [_GALLERY_HEADING, ""]
+    for label, uri in entries:
+        if label:
+            gallery += [f"**[{label}]**", ""]
+        gallery += [f"![关键帧 {label}]({uri})", ""]
+    return markdown.rstrip() + "\n\n" + "\n".join(gallery).rstrip() + "\n"
+
+
 def _load_segments(transcript_path: Path) -> list[dict]:
     """Read gen/transcript.json into segment dicts, with stable error codes."""
     try:
@@ -398,6 +512,7 @@ def generate_note(
     wall_time_s = time.monotonic() - started
 
     markdown = _ensure_timeline_section(_strip_code_fence(markdown), frames_meta)
+    markdown = _illustrate_note(markdown, frames_meta)
     check_cancel(cancel_event)
 
     return NoteResult(

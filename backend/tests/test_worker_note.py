@@ -12,6 +12,8 @@ parking), and transcript error codes.
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import threading
 from types import SimpleNamespace
 
@@ -941,3 +943,116 @@ def test_final_stage_without_legal_done_edge_parks(make_job, monkeypatch, data_d
 
     job = _row(job_id)
     assert job.status is JobStatus.ANALYZING_FRAMES  # parked, not DONE
+
+
+# --- illustrated notes (2027-01-01: 图文, not 纯文字) ------------------------
+
+needs_ffmpeg = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None, reason="ffmpeg not installed"
+)
+
+
+def _make_frame_jpg(path, color: str = "blue") -> None:
+    """Tiny real JPEG via ffmpeg (the frames stage's output shape)."""
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c={color}:s=320x240:d=1",
+         "-frames:v", "1", str(path)],
+        check=True, capture_output=True, timeout=60,
+    )
+
+
+@needs_ffmpeg
+def test_illustrated_note_embeds_frames_as_data_uris(tmp_path, monkeypatch):
+    """Real frames -> self-contained note: cover after the H1 + gallery at
+    the end, images as base64 data URIs (render anywhere, export intact)."""
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    p1 = frames_dir / "frame_00_00.jpg"
+    p2 = frames_dir / "frame_00_06.jpg"
+    _make_frame_jpg(p1, "blue")
+    _make_frame_jpg(p2, "red")
+    transcript = _write_transcript("illus", tmp_path)
+    _stub_provider(
+        monkeypatch,
+        FakeOpenAIClient([_FakeResponse("# 笔记\n\n## 简介\n内容")]),
+    )
+
+    result = generate_note(
+        _llm_cfg(tmp_path),
+        transcript,
+        {"frames": [str(p1), str(p2)], "count": 2},
+        threading.Event(),
+    )
+
+    md = result.markdown
+    assert "data:image/jpeg;base64," in md
+    assert "## 关键帧图集" in md
+    assert "![封面]" in md
+    assert "**[00:00]**" in md and "**[00:06]**" in md
+    # The cover sits right after the H1 title line.
+    lines = md.split("\n")
+    h1 = next(i for i, line in enumerate(lines) if line.startswith("# "))
+    assert "![封面]" in lines[h1 + 1] or "![封面]" in lines[h1 + 2]
+
+
+def test_illustrated_note_audio_only_passes_through(tmp_path, monkeypatch):
+    """No frames (audio-only job) -> the note stays text-only, no gallery."""
+    transcript = _write_transcript("noillus", tmp_path)
+    _stub_provider(
+        monkeypatch, FakeOpenAIClient([_FakeResponse("# 笔记\n\n## 简介\n内容")])
+    )
+
+    result = generate_note(_llm_cfg(tmp_path), transcript, None, threading.Event())
+
+    assert "data:image/jpeg" not in result.markdown
+    assert "关键帧图集" not in result.markdown
+
+
+def test_illustrated_note_caps_embedded_frames(tmp_path, monkeypatch):
+    """30 frames -> capped at EMBED_FRAME_CAP (24) by even subsample."""
+    paths = [f"/fake/frame_{i // 60:02d}_{i % 60:02d}.jpg" for i in range(0, 180, 6)]
+    assert len(paths) == 30
+    calls: list[str] = []
+
+    def fake_embed(src: str) -> str:
+        calls.append(src)
+        return "data:image/jpeg;base64,FAKE"
+
+    monkeypatch.setattr(notes_mod, "_embed_frame_data_uri", fake_embed)
+    transcript = _write_transcript("cap", tmp_path)
+    _stub_provider(
+        monkeypatch, FakeOpenAIClient([_FakeResponse("# 笔记\n\n## 简介\n内容")])
+    )
+
+    result = generate_note(
+        _llm_cfg(tmp_path), transcript, {"frames": paths, "count": 30},
+        threading.Event(),
+    )
+
+    md = result.markdown
+    assert md.count("![关键帧") == notes_mod.EMBED_FRAME_CAP
+    assert len(calls) == notes_mod.EMBED_FRAME_CAP
+    # Even subsample keeps temporal spread: first and last frames included.
+    assert calls[0] == paths[0]
+    assert paths[-1] in calls
+
+
+def test_illustrated_note_missing_frames_stay_text_only(tmp_path, monkeypatch):
+    """A missing frame file skips that image; the note still generates."""
+    transcript = _write_transcript("missing", tmp_path)
+    _stub_provider(
+        monkeypatch, FakeOpenAIClient([_FakeResponse("# 笔记\n\n## 简介\n内容")])
+    )
+
+    result = generate_note(
+        _llm_cfg(tmp_path),
+        transcript,
+        {"frames": ["/nonexistent/frame_00_00.jpg"], "count": 1},
+        threading.Event(),
+    )
+
+    assert "data:image/jpeg" not in result.markdown
+    assert "关键帧图集" not in result.markdown
+    # The deterministic timeline section is still there — illustration is
+    # additive and never removes content.
+    assert "关键帧时间线" in result.markdown

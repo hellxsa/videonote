@@ -8,7 +8,7 @@
 
 - **两种输入**：视频 URL（YouTube / Bilibili / 通用页面兜底）或本地文件上传（≤2GB）
 - **五阶段流水线**：下载 → 转写 → 抽帧 → 笔记生成 → PPT 生成，SSE 实时进度，取消/重试/崩溃自动恢复
-- **产物**：文字稿（SRT/VTT/JSON）、关键帧、结构化笔记（Markdown 渲染，**可导出 .md**）、PPT（deck.pptx 下载）
+- **产物**：文字稿（SRT/VTT/JSON）、关键帧、**图文结构化笔记**（Markdown 渲染，关键帧图内嵌——自包含 .md，导出到哪图片都在）、PPT（deck.pptx 下载）
 - **多用户**：注册/登录（JWT）、每用户配额与并发限制、API 限流
 - **LLM 网关界面配置**：`/settings` 页改 base URL / API key / 模型 / 上下文窗口（默认 128k），下一个任务即生效，无需重启
 - B 站 AI 字幕需登录态（SESSDATA cookie）；未配置时自动走语音识别
