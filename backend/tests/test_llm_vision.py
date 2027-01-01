@@ -496,3 +496,61 @@ def test_generate_slides_vision_off_text_only(tmp_path, monkeypatch):
     content = client.chat.completions.calls[0]["messages"][0]["content"]
     assert isinstance(content, str)
     assert "候选帧图片" not in content
+
+
+# ---------------------------------------------------------------------------
+# Chunker estimation: nested image format must cost a fixed per-image price
+# ---------------------------------------------------------------------------
+
+
+def test_chunker_nested_image_estimate_is_fixed_cost():
+    """Vendor estimator site-patch (2027-01-01): the OpenAI NESTED image
+    format (``image_url: {url: ...}``) must cost _TOKENS_PER_IMAGE, not
+    base64 characters. Live failure (job 0059c76f): 12 dense early frames
+    counted ~8.7k tokens/image -> 104k estimate > 96k budget -> the
+    chunker raised 'single segment too large to fit request'."""
+    from engine.vendor.gpt.request_chunker import (
+        _TOKENS_PER_IMAGE,
+        RequestChunker,
+    )
+
+    big_b64 = "A" * 40000  # ~10k "tokens" if counted by characters
+    msg = multimodal_user_message("正文", [("f", "data:image/jpeg;base64," + big_b64)])
+    rc = RequestChunker(lambda s, iu, **kw: [msg], 45 * 1024 * 1024)
+    est = rc._estimate_tokens([msg])
+    assert est < 2 * _TOKENS_PER_IMAGE  # fixed cost + text, not ~10000
+
+
+def test_dense_frames_chunk_fits_real_budget(tmp_path, monkeypatch):
+    """Regression for job 0059c76f: a chunk carrying the 12-frame cap must
+    still fit the real per-chunk budget in estimation."""
+    monkeypatch.setattr(
+        notes_mod,
+        "_embed_frame_data_uri",
+        lambda src: "data:image/jpeg;base64," + "A" * 40000,
+    )
+    frames = [
+        str(tmp_path / "gen" / "frames" / f"frame_00_{i:02d}.jpg")
+        for i in range(0, 60, 2)
+    ]  # 30 frames, dense in the first minute
+    gpt = notes_mod._NoteGPT(
+        client=None,
+        model="m",
+        frame_block=notes_mod._build_frame_block(
+            {"frames": frames, "count": 30}, vision=True
+        ),
+        frames=frames,
+        vision=True,
+        max_tokens_per_chunk=98304,
+    )
+    segs = [SimpleNamespace(start=0.0, end=3.0, text="开场白")]
+    msgs = gpt.create_messages(segs, title="t", tags="")
+    content = msgs[0]["content"]
+    assert sum(1 for b in content if b.get("type") == "image_url") == 12
+
+    from engine.vendor.gpt.request_chunker import RequestChunker
+
+    rc = RequestChunker(
+        lambda s, iu, **kw: msgs, 45 * 1024 * 1024, max_tokens=98304 - 2000
+    )
+    assert rc._fits(segs, [], title="t", tags="")

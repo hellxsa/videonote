@@ -70,7 +70,16 @@ class RequestChunker:
                 for key, value in obj.items():
                     # url 是 base64 data URI，固定计 _TOKENS_PER_IMAGE
                     #（OpenAI detail=auto：85 + 170×tiles，960×540≈765，取上限）
-                    total += _TOKENS_PER_IMAGE if key == "url" else self._count_tokens(value)
+                    # SITE PATCH (2027-01-01)：OpenAI 嵌套格式
+                    # {"type": "image_url", "image_url": {"url": ...}} 的 url 在
+                    # 内层 dict——原来按 base64 字符计（~8.7k token/图），12 张
+                    # 密集帧 ≈ 104k「token」直接超预算，chunker 抛
+                    # "single segment too large to fit request"（任务 0059c76f）。
+                    # 嵌套的 url 同样按固定成本计。
+                    if key == "url" or (isinstance(value, dict) and "url" in value):
+                        total += _TOKENS_PER_IMAGE
+                    else:
+                        total += self._count_tokens(value)
                 return total
             return sum(self._count_tokens(v) for v in obj.values())
         if isinstance(obj, (list, tuple)):
