@@ -36,11 +36,12 @@ logger = logging.getLogger(__name__)
 STALE_AFTER_S = 300
 SWEEP_INTERVAL_S = 60
 
-# WP-9 maintenance gate: artifact TTL cleanup (and, later, RQ registry
-# pruning) runs every SWEEP_INTERVAL_S * 60 seconds (~hourly), not every
-# sweep tick — the stale-job query is cheap, directory deletion and
-# registry fetches are not. TTL_DAYS=0 disables the cleanup inside
-# backend.app.cleanup regardless of the gate.
+# WP-9 maintenance gate: artifact TTL cleanup, the orphan job-dir sweep,
+# and RQ registry pruning run every SWEEP_INTERVAL_S * 60 seconds (~hourly),
+# not every sweep tick — the stale-job query is cheap, directory deletion
+# and registry fetches are not. TTL_DAYS=0 disables the TTL cleanup inside
+# backend.app.cleanup regardless of the gate (the orphan sweep is not gated
+# by the TTL: orphan dirs leak even when the TTL is off).
 MAINTENANCE_GATE_S = SWEEP_INTERVAL_S * 60
 
 # The only RQ task the sweeper enqueues; used to filter registry entries.
@@ -146,6 +147,11 @@ def run_maintenance(*, dry_run: bool = False) -> dict:
     except Exception:
         logger.exception("sweeper: ttl cleanup failed")
         results["ttl"] = {"error": True}
+    try:
+        results["orphans"] = cleanup_mod.sweep_orphan_job_dirs(dry_run=dry_run)
+    except Exception:
+        logger.exception("sweeper: orphan dir sweep failed")
+        results["orphans"] = {"error": True}
     try:
         results["rq_registries"] = prune_rq_registries()
     except Exception:

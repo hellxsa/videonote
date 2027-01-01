@@ -4,6 +4,8 @@ No Redis: queue.enqueue is monkeypatched (conftest enqueue_mock).
 """
 from __future__ import annotations
 
+import os
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from backend.app import db as db_mod
@@ -139,7 +141,7 @@ def test_run_maintenance_invokes_ttl_cleanup(worker_db, data_dir, monkeypatch):
     assert calls == [{"dry_run": False}, {"dry_run": True}]
 
 
-def test_run_maintenance_swallows_cleanup_failure(worker_db, monkeypatch):
+def test_run_maintenance_swallows_cleanup_failure(worker_db, data_dir, monkeypatch):
     """Housekeeping failures must never stall the crash-recovery loop."""
 
     def boom(*, dry_run=False, **kwargs):
@@ -148,6 +150,20 @@ def test_run_maintenance_swallows_cleanup_failure(worker_db, monkeypatch):
     monkeypatch.setattr(sweeper.cleanup_mod, "cleanup_expired_jobs", boom)
     result = sweeper.run_maintenance()  # must not raise
     assert result["ttl"] == {"error": True}
+
+
+def test_run_maintenance_sweeps_orphan_dirs(worker_db, data_dir):
+    """The hourly gate also deletes job dirs with no DB row."""
+    orphan_id = uuid.uuid4().hex
+    raw = data_dir / "jobs" / orphan_id / "raw"
+    raw.mkdir(parents=True)
+    ts = datetime.now(UTC).timestamp() - 2 * 3600
+    os.utime(data_dir / "jobs" / orphan_id, (ts, ts))
+
+    result = sweeper.run_maintenance()
+
+    assert result["orphans"]["deleted"] == [orphan_id]
+    assert not (data_dir / "jobs" / orphan_id).exists()
 
 
 # --- WP-9 RQ registry pruning ----------------------------------------------

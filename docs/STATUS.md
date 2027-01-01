@@ -16,7 +16,7 @@
 | WP-8 | 前端（登录/提交/进度/四 Tab 结果页） | ✅ e2e 18/18，**UI 评审待操作者** | 15 + e2e |
 | WP-9 | 加固（原子配额/日配额/并发上限/限流/TTL/成本统计/错误映射） | ✅ | 42 |
 
-合计：302 passed, 1 skipped（engine 集成测试，VNS_RUN_INTEGRATION=1 触发）。ruff 全绿。
+合计：347 passed, 1 skipped（engine 集成测试，VNS_RUN_INTEGRATION=1 触发）。ruff 全绿。
 
 ## 已验证的关键事实
 
@@ -54,7 +54,8 @@
 
 ## 运维备忘
 
-- **图文笔记（2027-01-01 起）**：note 生成后处理注入关键帧——H1 后封面图 + 末尾「关键帧图集」；帧缩至 640px 宽、base64 内嵌（自包含：应用直接渲染、导出 .md 图片不丢）；超过 24 帧均匀抽采样（首尾必含）；嵌入失败优雅降级纯文本，笔记生成绝不因插图失败。参数在 `engine/notes.py:EMBED_FRAME_*`。
+- **存储清理（2027-01-01 起）**：worker sweeper 每小时维护门控做两件事——① TTL 清理：删除 `created_at` 超过 `VNS_ARTIFACT_TTL_DAYS`（**生产设为 3 天**，代码默认 30）的任务（DB 行 + /data/jobs/<id> 目录，models/config 永不碰）；② **孤儿目录清扫**（`cleanup.sweep_orphan_job_dirs`）：删除无 DB 行、32 位 hex 命名、mtime 超过 1 小时的 /data/jobs/<id> 目录（防创建竞态；TTL 按行删，这种目录会永久泄漏）。生产 TTL=3 的落地方式（不重建容器）：`.env` 写入容器内 `/app/.env`（pydantic env_file 读取）+ `docker compose restart worker`；仓库 .env 也加了同名变量，未来 recreate 后依然生效。增速基线：~270MB/天（90 任务/3 天/824MB）。
+- **图文笔记（2027-01-01 起）**：note 生成后处理注入关键帧——H1 后封面图 + 末尾「关键帧图集」；帧缩至 640px 宽、base64 内嵌（自包含：应用直接渲染、导出 .md 图片不丢）；超过 24 帧均匀抽采样（首尾必含）；嵌入失败优雅降级纯文本，笔记生成绝不因插图失败。参数在 `engine/notes.py:EMBED_FRAME_*`。⚠ slides 阶段输入是 note.md 单次调用——`slides._load_note_text` 必须剥掉 data: URI（否则 base64 撑爆网关上下文，2027-01-01 已踩：545k tokens > 512k）。
 - **LLM 上下文 128k（2026-12-31 起）**：上下文窗口是网关属性，存 `llm_gateway_config.max_context_tokens`（默认 131072，/settings 页可改，4096–2000000 夹取）。note 阶段分块预算 = 上下文 − 32768 余量（128k → ~96k/块，长视频单次调用吞下），下限 12000（vendored 基线）。输出预算同步上调：DEFAULT 16384 / 重试 32768（reasoning 模型余量）。slides 是单次无分块调用（输入为笔记 markdown），不受分块预算影响。
 - **任务超时预算（2026-12-31 起）**：RQ 默认 180s 会杀掉长视频转写（CPU whisper RTF~0.5）。所有 process_job 入队点（API 创建/重试/上传、sweeper、runner 链式）统一走 `queue.enqueue_process_job(job_id, status)`，按「该状态启动的阶段」给预算：download 600s / **transcribe 7200s** / frames 900s / note 3600s / ppt 3600s。rq 按 per-job `job.timeout` 执行（worker/base.py），**改预算不需要重启/重建容器**；预算表在 `backend/app/queue.py:STATUS_STAGE_TIMEOUTS`，测试钉住每个 ACTIVE 状态都有显式预算。
 - **LLM 网关界面配置（2026-12-31 起）**：`/settings` 页（导航「设置」按钮）可改 base URL / API key / model，存 DB、优先于 .env、**下一个任务即生效无需重启**。key 只写不读（界面显示掩码，留空=保持不变）。任何登录用户可改（本地网络 MVP 取舍；管理员令牌门是后续项）。⚠ **容器启动脚本会跑 alembic——迁移文件必须 docker cp 到每个容器（backend 和 worker 都要），否则下次启动报 "Can't locate revision" 崩掉**（worker 已踩过一次）。
@@ -62,5 +63,5 @@
 - **一键运行：`./run.sh`**（启动全栈 + 打开浏览器；`--no-browser` / `status` / `down` / `--rebuild` 子命令见脚本头部注释）。注意：`down` 在 docker cp 补丁状态下会丢补丁；镜像重建成功后恢复安全。前端 dev server 以完全脱离方式启动（sh -c 双重 fork + exit 0 + stdio 重定向，npm 树由 launchd 收养），脚本退出不等待、不持有管道——三个坑都实测踩过，改动启动方式前先读 run.sh 内注释。
 - 栈：`docker compose up -d`（postgres/redis/backend/worker）。worker 容器同时跑 sweeper（清扫 + TTL + RQ 修剪）。
 - 配置：`.env`（gitignore）：VNS_LLM_BASE_URL/API_KEY/MODEL；compose 经 env_file 注入容器（required:false）。
-- 迁移：entrypoint 自动 `alembic upgrade head`（backend/alembic/，当前 head 7c9e2a4b1d63）。
+- 迁移：entrypoint 自动 `alembic upgrade head`（backend/alembic/，当前 head b7c2e4a6f918）。
 - 数据根：容器内 /data（卷 vns-data）；模型缓存 /data/models/whisper（共享，勿按任务隔离）。

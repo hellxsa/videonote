@@ -7,6 +7,7 @@ these tests assert that explicitly.
 """
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -47,6 +48,12 @@ def _make_job_dir(data_dir, job_id: str) -> None:
     raw = data_dir / "jobs" / job_id / "raw"
     raw.mkdir(parents=True)
     (raw / "video.mp4").write_bytes(b"x" * 32)
+
+
+def _age_path(path, age_s: float) -> None:
+    """Backdate a path's mtime so age guards see it as old."""
+    ts = datetime.now(UTC).timestamp() - age_s
+    os.utime(path, (ts, ts))
 
 
 def test_expired_job_row_artifacts_and_dir_deleted(worker_db, data_dir):
@@ -136,3 +143,75 @@ def test_dry_run_keeps_everything(worker_db, data_dir):
     with db_mod.SessionLocal() as s:
         assert s.get(Job, job_id) is not None
     assert (data_dir / "jobs" / job_id / "raw" / "video.mp4").is_file()
+
+
+# --- orphan job-dir sweep ----------------------------------------------------
+
+
+def test_orphan_dir_without_row_swept(worker_db, data_dir):
+    """A well-formed, aged job dir with no DB row is deleted."""
+    orphan_id = uuid.uuid4().hex
+    _make_job_dir(data_dir, orphan_id)
+    _age_path(data_dir / "jobs" / orphan_id, 2 * 3600)
+
+    result = cleanup.sweep_orphan_job_dirs()
+
+    assert result["deleted"] == [orphan_id]
+    assert result["failed"] == []
+    assert not (data_dir / "jobs" / orphan_id).exists()
+
+
+def test_fresh_orphan_dir_kept(worker_db, data_dir):
+    """Creation-race guard: a young dir without a row is NOT deleted."""
+    orphan_id = uuid.uuid4().hex
+    _make_job_dir(data_dir, orphan_id)
+
+    result = cleanup.sweep_orphan_job_dirs()
+
+    assert result["deleted"] == []
+    assert (data_dir / "jobs" / orphan_id / "raw" / "video.mp4").is_file()
+
+
+def test_dir_with_row_never_swept(worker_db, data_dir):
+    """The DB row is the source of truth: a live job's dir survives aging."""
+    with db_mod.SessionLocal() as s:
+        job_id = _seed_job(s, age_days=1)
+    _make_job_dir(data_dir, job_id)
+    _age_path(data_dir / "jobs" / job_id, 10 * 24 * 3600)
+
+    result = cleanup.sweep_orphan_job_dirs()
+
+    assert result["deleted"] == []
+    assert (data_dir / "jobs" / job_id / "raw" / "video.mp4").is_file()
+
+
+def test_non_job_id_dirs_never_swept(worker_db, data_dir):
+    """Only 32-hex-named dirs are candidates; anything else is left alone."""
+    stray = data_dir / "jobs" / "notes"
+    stray.mkdir(parents=True)
+    (stray / "keep.txt").write_text("x")
+    _age_path(stray, 10 * 24 * 3600)
+
+    result = cleanup.sweep_orphan_job_dirs()
+
+    assert result["deleted"] == []
+    assert result["scanned"] == 0
+    assert (stray / "keep.txt").is_file()
+
+
+def test_orphan_sweep_dry_run(worker_db, data_dir):
+    orphan_id = uuid.uuid4().hex
+    _make_job_dir(data_dir, orphan_id)
+    _age_path(data_dir / "jobs" / orphan_id, 2 * 3600)
+
+    result = cleanup.sweep_orphan_job_dirs(dry_run=True)
+
+    assert result["would_delete"] == [orphan_id]
+    assert (data_dir / "jobs" / orphan_id).is_dir()
+
+
+def test_orphan_sweep_missing_jobs_dir_is_noop(worker_db, data_dir):
+    """No data/jobs at all -> empty summary, no crash."""
+    result = cleanup.sweep_orphan_job_dirs()
+    assert result["scanned"] == 0
+    assert result["deleted"] == []
