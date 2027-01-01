@@ -344,6 +344,28 @@ def test_vision_note_unknown_marker_dropped(tmp_path, monkeypatch):
     assert "关键帧图集" in result.markdown  # mechanical fallback (0 embedded)
 
 
+def test_single_brace_markers_resolve(tmp_path, monkeypatch):
+    """Live evidence (job 17e2fce4): the model emits {frame:MM:SS} with ONE
+    brace pair — the parser must accept both brace counts."""
+    monkeypatch.setattr(notes_mod, "_embed_frame_data_uri", lambda src: FAKE_URI)
+    frames = [str(tmp_path / "gen" / "frames" / "frame_00_10.jpg")]
+    transcript = _write_transcript(
+        tmp_path, [{"start": 0.0, "end": 30.0, "text": "x"}]
+    )
+    model_md = "# 笔记\n\n## 分章节要点\n\n### [00:00] 章节\n\n- 要点\n\n{frame:00:10}\n"
+    client = _FakeClient([model_md])
+    _stub_provider(monkeypatch, notes_mod, client)
+
+    result = notes_mod.generate_note(
+        _cfg(tmp_path), transcript, {"frames": frames, "count": 1}, threading.Event()
+    )
+
+    md = result.markdown
+    assert f"![关键帧 00:10]({FAKE_URI})" in md
+    assert "{frame:" not in md
+    assert "关键帧图集" not in md
+
+
 def test_vision_off_keeps_text_prompt(tmp_path, monkeypatch):
     monkeypatch.setattr(notes_mod, "_embed_frame_data_uri", lambda src: FAKE_URI)
     frames = [str(tmp_path / "gen" / "frames" / "frame_00_10.jpg")]

@@ -341,7 +341,12 @@ def _frame_timestamp_label(path: str) -> str:
     return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
 
 
-_FRAME_MARKER_RE = re.compile(r"\{\{frame:(\d{1,3}):(\d{2})\}\}")
+# Marker syntax accepted from the model: one OR two braces on either side.
+# Live evidence (2027-01-01, job 17e2fce4): the model followed the prompt's
+# single-brace example exactly and emitted {frame:00:00} — a strict
+# {{frame:...}} regex resolved nothing. Brace-count leniency is the cheap
+# robustness here (a miss = literal marker text leaking into the note).
+_FRAME_MARKER_RE = re.compile(r"\{{1,2}frame:(\d{1,3}):(\d{2})\}{1,2}")
 
 
 def _resolve_frame_markers(markdown: str, frames_meta: dict | None) -> tuple[str, int]:
