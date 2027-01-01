@@ -1,0 +1,52 @@
+# GitHub Actions CI 配置示例（Python lint/test + 前端构建）。
+#
+# 为什么不在 .github/workflows/ 里：gh CLI 的 OAuth token 缺少 `workflow`
+# scope 时，GitHub 拒绝推送任何触碰 .github/workflows/ 的提交（2027-01-01
+# 实测：refusing to allow an OAuth App to create or update workflow）。
+# 想启用 CI 的两个办法：
+#   1. 在 GitHub 网页端新建 .github/workflows/ci.yml 并粘贴本文件内容
+#      （网页端编辑不受 OAuth scope 限制）；
+#   2. 或在终端运行 `gh auth refresh -s workflow --hostname github.com`
+#      授予 workflow scope 后，把本文件移回 .github/workflows/ci.yml 提交。
+#
+# 注意：CI 用 uv 管理 Python 依赖（uv sync --frozen）；本地开发用的是
+# .venv + pytest，两者等价。前端 job 跑 tsc + vite build（不含 e2e——
+# e2e 需要完整的栈，见 frontend/scripts/e2e.mjs）。
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Sync dependencies
+        run: uv sync --frozen
+      - name: Lint
+        run: uv run ruff check .
+      - name: Test
+        run: uv run pytest
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        run: npm install
+      - name: Build
+        run: npm run build
