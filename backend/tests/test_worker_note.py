@@ -228,12 +228,12 @@ def _stub_provider(monkeypatch, client: FakeOpenAIClient) -> FakeOpenAIClient:
     return client
 
 
-def _llm_cfg(tmp_path, max_context_tokens: int = 131072) -> JobConfig:
+def _llm_cfg(tmp_path, max_context_tokens: int = 131072, vision: bool = True) -> JobConfig:
     return JobConfig(
         job_dir=tmp_path,
         llm=LLMConfig(
             base_url="http://fake-gateway/v1", api_key="fake-key", model="fake-model",
-            max_context_tokens=max_context_tokens,
+            max_context_tokens=max_context_tokens, vision=vision,
         ),
     )
 
@@ -1009,7 +1009,12 @@ def test_illustrated_note_audio_only_passes_through(tmp_path, monkeypatch):
 
 
 def test_illustrated_note_caps_embedded_frames(tmp_path, monkeypatch):
-    """30 frames -> capped at EMBED_FRAME_CAP (24) by even subsample."""
+    """30 frames -> capped at EMBED_FRAME_CAP (24) by even subsample.
+
+    Vision is OFF here on purpose: this test pins the MECHANICAL gallery
+    contract (one embed call per gallery frame). The vision path adds its
+    own per-chunk embeds — covered in test_llm_vision.py.
+    """
     paths = [f"/fake/frame_{i // 60:02d}_{i % 60:02d}.jpg" for i in range(0, 180, 6)]
     assert len(paths) == 30
     calls: list[str] = []
@@ -1025,7 +1030,7 @@ def test_illustrated_note_caps_embedded_frames(tmp_path, monkeypatch):
     )
 
     result = generate_note(
-        _llm_cfg(tmp_path), transcript, {"frames": paths, "count": 30},
+        _llm_cfg(tmp_path, vision=False), transcript, {"frames": paths, "count": 30},
         threading.Event(),
     )
 

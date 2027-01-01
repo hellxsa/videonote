@@ -30,12 +30,17 @@ What this facade adds on top (subclass + post-processing, no vendor edits):
 - Checkpoints disabled (``checkpoint_dir=None``): the stage's own
   ``gen/note.md`` marker is the single resume mechanism — no second source
   of truth for progress.
-- Frames are TEXT-ONLY (the model receives no images): the FRAMES artifact
-  meta's filenames carry ``mm:ss`` timestamps (``engine.frames`` naming
-  convention); the timeline block is injected as text context, and the final
-  note is guaranteed to carry a ``## 关键帧时间线`` section (system-appended
-  when the model skipped it). Audio-only jobs (no FRAMES artifact) get the
-  deterministic "无" line.
+- Frames: the FRAMES artifact meta's filenames carry ``mm:ss`` timestamps
+  (``engine.frames`` naming convention); the timeline block is injected as
+  text context, and the final note is guaranteed to carry a
+  ``## 关键帧时间线`` section (system-appended when the model skipped it).
+  Audio-only jobs (no FRAMES artifact) get the deterministic "无" line.
+  Vision (2027-01-01, ``LLMConfig.vision``): each chunk's prompt additionally
+  carries the keyframes near its time range as image blocks, and the model
+  places ``{frame:MM:SS}}`` markers where a frame matches a section's
+  content — ``_illustrate_note`` resolves them to inline images. Without
+  markers (vision off, gateway degradation, or a model that placed none)
+  the mechanical cover+gallery illustration applies.
 - Gateway usage (prompt/completion/reasoning/total tokens, call count, wall
   time) accumulated into :class:`NoteResult` — the WP-7 quota-pricing
   baseline.
@@ -48,13 +53,9 @@ stays quiet (the API owns CANCELLED).
 """
 from __future__ import annotations
 
-import base64
 import json
 import logging
-import os
 import re
-import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -65,12 +66,13 @@ from engine.errors import (
     EngineError,
     LLMNotConfiguredError,
 )
-from engine.frames import _filename_seconds
+from engine.frames import _filename_seconds, embed_frame_data_uri
 from engine.llm_base import (
     DEFAULT_MAX_TOKENS,
     RETRY_MAX_TOKENS,
     GatewayChokePoint,
     chunk_budget,
+    multimodal_user_message,
 )
 from engine.vendor.exceptions.task import check_cancel
 from engine.vendor.gpt.provider.OpenAI_compatible_provider import (
@@ -165,6 +167,7 @@ _MERGE_PROMPT = """你将收到多个来自同一视频的 Markdown 笔记片段
 - 相同或同义主题的章节合并为一个，保留最早出现的标题；
   同一主题分散在多个片段中的内容按时间顺序组织到同一章节下
 - 保留所有 [mm:ss] / [h:mm:ss] 时间戳标记
+- 原样保留 {frame:MM:SS} 图片标记行（不要改写、翻译或删除；插图位置由标记决定）
 - 「简介」保留信息最全的一份；「金句引用」汇总各片段引语并去重（保留时间戳）；
   「关键帧时间线」只保留一份完整列表
 - 保持中文输出，专有名词保留英文
@@ -175,6 +178,17 @@ _FRAME_BLOCK_NONE = (
     "本视频未提取到关键帧（纯音频内容）。你必须在笔记末尾输出「## 关键帧时间线」"
     "章节，内容写：无（纯音频内容，未提取关键帧）。"
 )
+
+# Appended to a chunk's prompt ONLY when keyframe images actually ride along
+# (appended post-format: single braces are literal — _MERGE_PROMPT-style).
+_VISION_MARKER_BLOCK = """
+【关键帧图片（随本次调用附上）】
+每张图片前有标注 [MM:SS] 与文件名的文本行。当某张图片的画面内容与某章节的内容直接相关时，
+在该章节的要点之后单独一行输出：
+{frame:MM:SS}
+（时间戳必须是随附图片标注中存在的时间；标记只用于定位插图——笔记正文内容只能来自转写稿，
+禁止把画面内容当作事实写进正文。没有相关图片的章节不要输出任何标记。）"""
+
 
 _TIMELINE_HEADING_RE = re.compile(r"(?m)^#{1,6}[^\n]*关键帧时间线")
 
@@ -219,15 +233,26 @@ def _frame_count(frames_meta: dict | None, seconds: list[float]) -> int:
     return len(seconds)
 
 
-def _build_frame_block(frames_meta: dict | None) -> str:
-    """Text-only frame context injected into every chunk's prompt."""
+def _build_frame_block(frames_meta: dict | None, *, vision: bool = False) -> str:
+    """Frame context injected into every chunk's prompt.
+
+    vision=True only drops the "no screenshots are sent" claim — the chunks
+    MAY carry image blocks (see _NoteGPT._chunk_frame_images). The marker
+    instructions live in _VISION_MARKER_BLOCK, appended per chunk only when
+    images actually ride along, so a frame-less chunk never promises images.
+    """
     seconds = _frame_timestamps(frames_meta)
     if not seconds:
         return _FRAME_BLOCK_NONE
     count = _frame_count(frames_meta, seconds)
     lines = "\n".join(f"- [{_fmt_ts(s)}]" for s in seconds)
+    header = (
+        "【关键帧信息】"
+        if vision
+        else "【关键帧信息】（纯文字：不会向模型发送任何截图）"
+    )
     return (
-        "【关键帧信息】（纯文字：不会向模型发送任何截图）\n"
+        f"{header}\n"
         f"视频共提取 {count} 张关键帧，时间点如下：\n{lines}\n"
         "你必须在笔记末尾输出「## 关键帧时间线」章节：逐行列出以上全部时间点，"
         "格式 `- [mm:ss]`；不得增删时间点，不得编造。"
@@ -316,36 +341,97 @@ def _frame_timestamp_label(path: str) -> str:
     return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
 
 
-def _embed_frame_data_uri(src: str) -> str | None:
-    """Downscale one frame and return its base64 data URI (None on failure)."""
-    fd, tmp = tempfile.mkstemp(prefix="vns-embed-", suffix=".jpg")
-    os.close(fd)
-    try:
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", src,
-             "-vf", f"scale={EMBED_FRAME_WIDTH}:-2",
-             "-q:v", str(EMBED_FRAME_JPEG_Q), tmp],
-            capture_output=True, timeout=60,
-        )
-        if proc.returncode != 0:
+_FRAME_MARKER_RE = re.compile(r"\{\{frame:(\d{1,3}):(\d{2})\}\}")
+
+
+def _resolve_frame_markers(markdown: str, frames_meta: dict | None) -> tuple[str, int]:
+    """Replace ``{frame:MM:SS}`` markers with embedded images.
+
+    The vision-enabled note model places markers where a keyframe matches a
+    section's content; this resolves them to data URIs (same downscale
+    contract as the gallery). Markers with no matching frame — or frames
+    that fail to embed — are REMOVED, never left as raw text; duplicate
+    timestamps embed once. Returns (markdown, embedded_count); 0 embedded
+    means the caller falls back to the mechanical cover+gallery.
+    """
+    if not _FRAME_MARKER_RE.search(markdown):
+        return markdown, 0
+    frames = frames_meta.get("frames") if frames_meta else None
+    if not isinstance(frames, list):
+        return markdown, 0
+    by_seconds: dict[int, str] = {}
+    for p in frames:
+        if isinstance(p, str) and p:
+            seconds = _filename_seconds(Path(p).name)
+            if seconds is not None:
+                by_seconds.setdefault(int(seconds), p)
+    embedded = 0
+    seen: set[int] = set()
+
+    def _sub(match: re.Match) -> str:
+        nonlocal embedded
+        seconds = int(match.group(1)) * 60 + int(match.group(2))
+        path = by_seconds.get(seconds)
+        if path is None or seconds in seen:
+            return ""  # unknown timestamp / duplicate: drop silently
+        uri = _embed_frame_data_uri(path)
+        if uri is None:
+            logger.warning("illustrated note: marker frame failed to embed: %s", path)
+            return ""
+        seen.add(seconds)
+        embedded += 1
+        return f"![关键帧 {_frame_timestamp_label(path)}]({uri})"
+
+    result = _FRAME_MARKER_RE.sub(_sub, markdown)
+    # Whole-line markers leave blank lines when dropped; tidy them up.
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result, embedded
+
+
+def _segment_window(segments) -> tuple[float, float] | None:
+    """(start, end) seconds covered by a chunk's segments, or None.
+
+    Segments arrive as TranscriptSegment objects (vendored) or dicts; a
+    chunk with any unparseable timing returns None (the caller then caps
+    the frame count over all frames instead of windowing).
+    """
+    starts: list[float] = []
+    ends: list[float] = []
+    for seg in segments:
+        start = seg.get("start") if isinstance(seg, dict) else getattr(seg, "start", None)
+        end = seg.get("end") if isinstance(seg, dict) else getattr(seg, "end", None)
+        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
             return None
-        data = Path(tmp).read_bytes()
-        if not data:
-            return None
-        return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
-    except (OSError, subprocess.SubprocessError):
+        starts.append(float(start))
+        ends.append(float(end))
+    if not starts:
         return None
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    return min(starts), max(ends)
+
+
+def _embed_frame_data_uri(src: str) -> str | None:
+    """Downscale one frame and return its base64 data URI (None on failure).
+
+    Delegates to engine.frames.embed_frame_data_uri (shared with the slides
+    stage). Kept as a module-level name: tests monkeypatch it.
+    """
+    return embed_frame_data_uri(src, width=EMBED_FRAME_WIDTH, jpeg_q=EMBED_FRAME_JPEG_Q)
 
 
 def _illustrate_note(markdown: str, frames_meta: dict | None) -> str:
-    """Embed keyframes: a cover image after the H1, a 关键帧图集 gallery at
-    the end. Passes the markdown through untouched when no frame is usable.
+    """Embed keyframes into the note.
+
+    Two placement modes:
+    1. Content-driven (vision path): the model emitted ``{frame:MM:SS}}``
+       markers where a frame matches a section — they resolve to inline
+       images; no mechanical cover/gallery rides on top.
+    2. Mechanical (fallback, no markers): a cover image after the H1 and a
+       关键帧图集 gallery at the end.
+    Passes the markdown through untouched when no frame is usable.
     """
+    markdown, embedded = _resolve_frame_markers(markdown, frames_meta)
+    if embedded:
+        return markdown
     frames = frames_meta.get("frames") if frames_meta else None
     if not isinstance(frames, list) or not frames:
         return markdown
@@ -427,6 +513,8 @@ class _NoteGPT(GatewayChokePoint, UniversalGPT):
         model: str,
         *,
         frame_block: str,
+        frames: list[str] | None = None,
+        vision: bool = False,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         retry_max_tokens: int = RETRY_MAX_TOKENS,
         **kwargs,
@@ -434,7 +522,47 @@ class _NoteGPT(GatewayChokePoint, UniversalGPT):
         kwargs.pop("checkpoint_dir", None)  # forced off by this facade
         super().__init__(client, model, checkpoint_dir=None, **kwargs)
         self._frame_block = frame_block
+        self._frames = frames or []
+        self._vision = vision
+        # Embed cache: the vendored chunker calls create_messages repeatedly
+        # (size estimation + the real call); without this, every estimation
+        # pass re-runs ffmpeg per frame.
+        self._image_cache: dict[str, str | None] = {}
         self._init_gateway(max_tokens=max_tokens, retry_max_tokens=retry_max_tokens)
+
+    # Vision: frames attached per chunk, windowed to the chunk's time range.
+    _CHUNK_FRAME_MARGIN_S = 60
+    _CHUNK_FRAME_CAP = 12
+
+    def _chunk_frame_images(self, segments) -> list[tuple[str, str]]:
+        """(label, data_uri) pairs for the frames near this chunk's range.
+
+        Best-effort: unreadable/undecodable frames are skipped; an empty
+        result keeps the call text-only (and the marker block off too).
+        """
+        if not self._vision or not self._frames:
+            return []
+        paths = self._frames
+        window = _segment_window(segments)
+        if window is not None:
+            t0, t1 = window
+            lo = t0 - self._CHUNK_FRAME_MARGIN_S
+            hi = t1 + self._CHUNK_FRAME_MARGIN_S
+            windowed = []
+            for p in paths:
+                seconds = _filename_seconds(Path(p).name)
+                if seconds is not None and lo <= seconds <= hi:
+                    windowed.append(p)
+            paths = windowed
+        images: list[tuple[str, str]] = []
+        for p in _select_embed_frames(paths, cap=self._CHUNK_FRAME_CAP):
+            if p not in self._image_cache:
+                self._image_cache[p] = _embed_frame_data_uri(p)
+            uri = self._image_cache[p]
+            if uri:
+                label = f"关键帧 [{_frame_timestamp_label(p)}] {Path(p).name}"
+                images.append((label, uri))
+        return images
 
     def create_messages(self, segments, **kwargs):
         title = kwargs.get("title") or ""
@@ -450,12 +578,16 @@ class _NoteGPT(GatewayChokePoint, UniversalGPT):
             frame_block=self._frame_block,
             segment_text=self._build_segment_text(segments),
         )
+        images = self._chunk_frame_images(segments)
+        if images:
+            content += _VISION_MARKER_BLOCK
         outline = kwargs.get("outline")
         if outline:
             content += _OUTLINE_BLOCK.format(outline=outline)
-        # String content (not a multimodal array): the gateway model is
-        # text-only and non-multimodal endpoints reject array content
-        # (vendored issue #282 semantics).
+        # Vision gateways receive list content (OpenAI image blocks); the
+        # choke point degrades to text-only when a gateway rejects images.
+        if images:
+            return [multimodal_user_message(content, images)]
         return [{"role": "user", "content": content}]
 
     def _build_merge_messages(self, partials: list) -> list:
@@ -489,7 +621,12 @@ def generate_note(
             "LLM 网关未配置：需要 VNS_LLM_BASE_URL 与 VNS_LLM_API_KEY"
         )
     segments = _load_segments(transcript_path)
-    frame_block = _build_frame_block(frames_meta)
+    frames_paths: list[str] | None = None
+    if frames_meta and isinstance(frames_meta.get("frames"), list):
+        frames_paths = [
+            str(p) for p in frames_meta["frames"] if isinstance(p, str) and p
+        ] or None
+    frame_block = _build_frame_block(frames_meta, vision=cfg.llm.vision)
 
     provider = OpenAICompatibleProvider(
         api_key=cfg.llm.api_key,
@@ -500,6 +637,8 @@ def generate_note(
         client=provider.get_client,
         model=cfg.llm.model,
         frame_block=frame_block,
+        frames=frames_paths,
+        vision=cfg.llm.vision,
         # 128k-aware chunking (2026-12-31): the transcript chunk budget is
         # derived from the gateway's context window (LLMConfig.max_context_tokens)
         # instead of the vendored 12k default — long videos stay in ONE call.

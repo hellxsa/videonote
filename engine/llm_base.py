@@ -71,6 +71,85 @@ def chunk_budget(context_tokens: int) -> int:
     return max(MIN_CHUNK_TOKENS, context_tokens - CONTEXT_HEADROOM_TOKENS)
 
 
+# ---------------------------------------------------------------------------
+# Vision support (2027-01-01): the operator gateway serves a multimodal
+# model (verified live: red/blue test images answered correctly), so the
+# notes and slides stages send keyframes as OpenAI image blocks. The SDK
+# passes list content through untouched — no client change needed here.
+#
+# Degradation contract: if the gateway REJECTS image input (400/415/422 +
+# vision/image keyword), the host instance degrades to text-only once —
+# images are stripped and the call retried; later calls in the same job
+# skip images entirely. A job never fails because a gateway lacks vision;
+# it just loses content-driven frame placement (notes fall back to the
+# mechanical illustration, slides to timestamp-only picks).
+# ---------------------------------------------------------------------------
+
+_VISION_REJECT_STATUSES = (400, 415, 422)
+_VISION_REJECT_HINTS = ("vision", "multimodal", "multi-modal", "modality", "image")
+
+
+def multimodal_user_message(text: str, images: list[tuple[str, str]]) -> dict:
+    """OpenAI vision user message: prompt text + labeled image blocks.
+
+    Each image is preceded by its label as a text block (``候选帧 [03:24]
+    frames/frame_03_24.jpg``), so the model can refer frames back to the
+    prompt's path lists verbatim.
+    """
+    content: list[dict] = [{"type": "text", "text": text}]
+    for label, data_uri in images:
+        content.append({"type": "text", "text": label})
+        content.append({"type": "image_url", "image_url": {"url": data_uri}})
+    return {"role": "user", "content": content}
+
+
+def message_has_images(messages: list) -> bool:
+    """True when any message carries an image_url content block."""
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "image_url":
+                    return True
+    return False
+
+
+def strip_image_blocks(messages: list) -> list:
+    """Text-only copy of (possibly multimodal) messages — vision fallback.
+
+    Image blocks are dropped; adjacent text blocks are joined. The prompt
+    text still references attached images, so a degraded model may emit
+    frame markers it cannot ground — downstream marker resolution is
+    best-effort by design (unresolved markers are dropped, never fatal).
+    """
+    stripped = []
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            stripped.append(msg)
+            continue
+        texts = [
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        new_msg = dict(msg)
+        new_msg["content"] = "\n\n".join(t for t in texts if t)
+        stripped.append(new_msg)
+    return stripped
+
+
+def _looks_like_vision_unsupported(exc: Exception) -> bool:
+    """Heuristic: an HTTP 4xx that mentions image/vision/modality support."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    if status not in _VISION_REJECT_STATUSES:
+        return False
+    text = str(exc).lower()
+    return any(hint in text for hint in _VISION_REJECT_HINTS)
+
+
 class GatewayChokePoint:
     """Mixin: every gateway LLM call runs through here (see module docstring).
 
@@ -98,9 +177,13 @@ class GatewayChokePoint:
         self.completion_tokens = 0
         self.reasoning_tokens = 0
         self.total_tokens = 0
+        # Vision degradation state (see module header): flipped once when the
+        # gateway rejects image input; every later call in this job is
+        # text-only without re-probing.
+        self._vision_degraded = False
 
     def _do_create(self, messages: list):
-        """Vendored temperature-fallback, plus the explicit max_tokens budget."""
+        """Vendored temperature-fallback, explicit budget, vision degradation."""
         try:
             return self.client.chat.completions.create(
                 model=self.model,
@@ -118,6 +201,18 @@ class GatewayChokePoint:
                     messages=messages,
                     max_tokens=self._budget,
                 )
+            if (
+                not self._vision_degraded
+                and message_has_images(messages)
+                and _looks_like_vision_unsupported(exc)
+            ):
+                self._vision_degraded = True
+                logger.warning(
+                    "网关拒绝图片输入（%s）；本任务降级为纯文本（剥离图片重试，"
+                    "后续调用不再附图）",
+                    exc,
+                )
+                return self._do_create(strip_image_blocks(messages))
             raise
 
     def _chat_completion_create(self, messages: list):

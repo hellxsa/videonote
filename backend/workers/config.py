@@ -52,6 +52,7 @@ def _db_llm_config() -> LLMConfig | None:
             api_key=row.api_key,
             model=row.model,
             max_context_tokens=row.max_context_tokens or 131072,
+            vision=settings.llm_vision,
         )
     except Exception:
         logger.warning(
@@ -75,6 +76,7 @@ def build_job_config(job_dir: Path) -> JobConfig:
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key,
             model=settings.llm_model,
+            vision=settings.llm_vision,
         )
     return JobConfig(
         job_dir=Path(job_dir),

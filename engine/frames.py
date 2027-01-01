@@ -18,8 +18,11 @@ NO VLM ranking here (that is WP-5). Pure ffmpeg + vendored VideoReader.
 """
 from __future__ import annotations
 
+import base64
 import logging
+import os
 import re
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -50,6 +53,40 @@ def _filename_seconds(name: str) -> float | None:
         return None
     mm, ss = map(int, match.groups())
     return mm * 60 + ss
+
+
+def embed_frame_data_uri(
+    src: str, *, width: int = 640, jpeg_q: int = 5, timeout_s: int = 60
+) -> str | None:
+    """Downscale one frame to ``width`` px and return its JPEG base64 data URI.
+
+    None on ANY failure (missing file, ffmpeg error, empty output): frames
+    are best-effort context, callers skip the image and carry on. Shared by
+    the note (embedding) and slides (vision prompt) stages so the downscale
+    contract stays single-sourced.
+    """
+    fd, tmp = tempfile.mkstemp(prefix="vns-embed-", suffix=".jpg")
+    os.close(fd)
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-i", src,
+             "-vf", f"scale={width}:-2",
+             "-q:v", str(jpeg_q), tmp],
+            capture_output=True, timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            return None
+        data = Path(tmp).read_bytes()
+        if not data:
+            return None
+        return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def _scene_timestamps(media_path: str, cancel_event: threading.Event | None) -> list[float]:

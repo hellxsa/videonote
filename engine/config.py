@@ -26,6 +26,12 @@ class LLMConfig:
     # 131072 = 128k — the deployment's gateway (2026-12-31); editable per
     # gateway from the UI (/settings -> llm_gateway_config.max_context_tokens).
     max_context_tokens: int = 131072
+    # Vision input (2027-01-01): notes/slides send keyframes as image blocks
+    # when True (the operator gateway is multimodal — verified live). The
+    # choke point degrades to text-only once per job if the gateway rejects
+    # image input, so a wrong True on a vision-less gateway costs one failed
+    # call, never a failed job. VNS_LLM_VISION=0 disables proactively.
+    vision: bool = True
 
 
 @dataclass(frozen=True)

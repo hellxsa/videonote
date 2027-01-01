@@ -52,11 +52,12 @@ from engine.errors import (
     NoteMissingError,
     SlidesInvalidError,
 )
-from engine.frames import _filename_seconds
+from engine.frames import _filename_seconds, embed_frame_data_uri
 from engine.llm_base import (
     DEFAULT_MAX_TOKENS,
     RETRY_MAX_TOKENS,
     GatewayChokePoint,
+    multimodal_user_message,
 )
 from engine.themes import DEFAULT_THEME, THEME_NAMES
 from engine.vendor.exceptions.task import check_cancel
@@ -167,6 +168,7 @@ _SLIDES_PROMPT_TEMPLATE = (
     "\n"
     "【可用帧文件列表】（image 字段唯一允许的取值，相对 gen/ 目录）\n"
     "{frames_list}\n"
+    "{vision_note}"
     "\n"
     "【关键帧时间线】\n"
     "{frame_timeline}\n"
@@ -411,6 +413,8 @@ def _build_prompt(
     note_text: str,
     title: str,
     frame_refs: list[str],
+    *,
+    vision: bool = False,
 ) -> str:
     title_block = title if title else "（未提供标题：请根据笔记内容自拟一个简洁的标题页标题）"
     if frame_refs:
@@ -425,20 +429,65 @@ def _build_prompt(
     else:
         frames_list = "无（纯音频内容；所有幻灯片的 image 必须为 null）"
         example = ""
+    # Vision (2027-01-01): when the candidate frames ride along as image
+    # blocks, tell the model to pick by picture CONTENT — the timestamp-only
+    # pick was the pre-vision behavior (the frame timeline block still helps).
+    vision_note = ""
+    if vision and frame_refs:
+        vision_note = (
+            "\n【候选帧图片（随本次调用附上）】\n"
+            "已按【可用帧文件列表】的顺序附上候选关键帧图片（每张图前有标注其路径与"
+            "时间点的文本行）。选图必须依据画面内容：image 字段所选帧的画面内容要与"
+            "该页幻灯片的主题相关（例如讲 UI 界面的页配展示界面的帧），"
+            "不要只按时间戳猜测。\n"
+        )
     return _SLIDES_PROMPT_TEMPLATE.format(
         title_block=title_block,
         frames_list=frames_list,
         frame_timeline=_frame_timeline_text(frame_refs),
         note_text=note_text,
         image_example=example,
+        vision_note=vision_note,
     )
 
 
-def _messages_for_retry(previous: str, errors: list[str]) -> list[dict]:
+def _load_frame_images(gen_dir: Path, frame_refs: list[str]) -> list[tuple[str, str]]:
+    """(label, data_uri) pairs for the candidate frames (best-effort).
+
+    Missing/undecodable frames are skipped — the prompt keeps their paths in
+    the list (validation unchanged), they just don't get a picture block.
+    """
+    images: list[tuple[str, str]] = []
+    for ref in frame_refs:
+        path = Path(gen_dir) / ref
+        if not path.is_file():
+            continue
+        uri = embed_frame_data_uri(str(path))
+        if uri is None:
+            continue
+        seconds = _filename_seconds(PurePosixPath(ref).name)
+        label = (
+            f"候选帧 [{_fmt_ts(seconds)}] {ref}"
+            if seconds is not None
+            else f"候选帧 {ref}"
+        )
+        images.append((label, uri))
+    return images
+
+
+def _messages_for_retry(
+    previous: str,
+    errors: list[str],
+    images: list[tuple[str, str]] | None = None,
+) -> list[dict]:
     numbered = "\n".join(f"{i}. {err}" for i, err in enumerate(errors, start=1))
     content = _SLIDES_RETRY_TEMPLATE.format(
         errors=numbered, previous=previous
     )
+    # Re-attach the candidate frames: the retry picks from the same pictures
+    # the first call saw (vision consistency across attempts).
+    if images:
+        return [multimodal_user_message(content, images)]
     return [{"role": "user", "content": content}]
 
 
@@ -474,9 +523,18 @@ def generate_slides(
     )
     gpt = _SlidesGPT(client=provider.get_client, model=cfg.llm.model)
 
-    prompt = _build_prompt(note_text, title, frame_refs)
+    # Vision: attach the candidate frames so the model picks image slides by
+    # picture CONTENT, not by timestamp alone. An empty list (vision off /
+    # no frames / all frames unreadable) keeps the call text-only.
+    frame_images: list[tuple[str, str]] = []
+    if cfg.llm.vision and frame_refs:
+        frame_images = _load_frame_images(cfg.gen_dir, frame_refs)
+    prompt = _build_prompt(note_text, title, frame_refs, vision=bool(frame_images))
     started = time.monotonic()
-    messages = [{"role": "user", "content": prompt}]
+    if frame_images:
+        messages = [multimodal_user_message(prompt, frame_images)]
+    else:
+        messages = [{"role": "user", "content": prompt}]
     response = gpt.complete(messages)
     raw_text = GatewayChokePoint._content_or_none(response) or ""
     check_cancel(cancel_event)
@@ -489,7 +547,7 @@ def generate_slides(
             "slides.json 校验失败（%s），带错误反馈重试一次", "; ".join(errors[:5])
         )
         check_cancel(cancel_event)
-        messages = _messages_for_retry(raw_text, errors)
+        messages = _messages_for_retry(raw_text, errors, frame_images)
         response = gpt.complete(messages)
         raw_text = GatewayChokePoint._content_or_none(response) or ""
         attempts = 2

@@ -67,6 +67,11 @@ class Settings(BaseSettings):
     # never return it in an API response (docs/CONTRACTS.md engine rule 4).
     llm_api_key: str = Field(default="", repr=False)
     llm_model: str = ""
+    # Vision input for the notes/slides stages (2027-01-01): keyframes go to
+    # the gateway as image blocks. The choke point degrades to text-only
+    # automatically when the gateway rejects image input; set 0 to disable
+    # proactively on a vision-less gateway.
+    llm_vision: bool = True
 
 
 settings = Settings()
