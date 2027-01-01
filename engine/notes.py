@@ -1,10 +1,12 @@
 """Note-generation facade (WP-6): transcript (+ frame timeline) -> Markdown note.
 
 SITE facade — not vendored. It composes the vendored GPT stack
-(``engine.vendor.gpt``) into the site's structured-note contract:
-
-    # 标题 / ## 简介 / ## 分章节要点(带时间戳) / ## 金句引用(带时间戳)
-    / ## 关键帧时间线
+(``engine.vendor.gpt``) into the site's note contract — the operator's
+TEACHING-EXPERT prompt (2027-01-01): knowledge-point extraction, logical
+organization, key-term emphasis, examples, section summaries, and TABLES
+for comparative content — plus the pipeline glue: video title, keyframe
+timeline section, ``{frame:...}`` illustration markers, and the
+anti-fabrication constraints.
 
 What the vendored code provides (unchanged): request_chunker split+merge for
 long transcripts, outline injection for heading consistency across chunks,
@@ -107,45 +109,45 @@ class NoteResult:
 # MERGE_PROMPT into the site's structured-note contract).
 # --------------------------------------------------------------------------
 
-_NOTE_PROMPT_TEMPLATE = """你是一名专业的视频笔记整理助手。
-请根据视频转录内容，整理出一篇结构化的中文 Markdown 笔记。
+# The operator's verbatim teaching-expert prompt (2027-01-01) — the table
+# example's ``{{x: ...}}`` double braces are .format() escapes that render
+# to single braces in the final prompt. Pipeline glue around it: title,
+# keyframe block, anti-fabrication constraints, transcript payload. Marker
+# instructions ride via _VISION_MARKER_BLOCK (appended when frames attach).
+_NOTE_PROMPT_TEMPLATE = """你是一位经验丰富的教学专家，擅长将老师的口播内容转化为结构化的学习笔记。
+请根据以下老师的口播文稿，生成一份详细的学习笔记，要求：
+知识点提取：提取所有重要的知识点
+结构化组织：按照逻辑顺序组织内容
+详细解释：每个知识点都要有清晰易懂的解释
+重点标注：标注重要概念、关键术语
+示例说明：如果有例子，要详细说明
+总结归纳：在适当位置添加小结
+表格展示：对于对比性、分类性或总结性的内容，使用表格形式展示
+请以 Markdown 格式输出，使用标题、列表、加粗、表格等格式让笔记更易读。
+特别提醒：
+当内容涉及对比、分类、属性总结时，请使用表格格式
+表格格式示例：
+| 项目 | 说明 | 示例 |
+|------|------|------|
+| 语法 | 定义 | 代码 |
+| 列表推导式 | 简洁创建列表 | [x for x in range(10)] |
+| 字典推导式 | 简洁创建字典 | {{x: x**2 for x in range(5)}} |
 
-语言要求：
-- 笔记正文使用**中文**；专有名词、技术术语、品牌名称和人名适当保留**英文**原文。
+语言要求：笔记正文使用**中文**；专有名词、技术术语、品牌名称和人名适当保留**英文**原文。
 {title_block}
-【输出结构】必须严格按以下顺序与层级输出；仅返回 Markdown 正文，不要用 ``` 代码块包裹：
-
-# 标题
-{title_instruction}
-
-## 简介
-用 3-5 句话概括视频主题、主要内容与结论。
-
-## 分章节要点
-按视频内容顺序划分章节。每个章节用三级标题并标注该章节起始时间戳：
-
-### [mm:ss] 章节标题
-
-（视频超过 1 小时时时间戳写作 [h:mm:ss]；时间戳取该章节第一条转写分段的开始时间。）
-章节要点要求：
-- 保留关键事实、数据、示例、结论与建议，信息尽可能完整；
-- 省略广告、寒暄、填充词等无关内容；
-- 数学公式必须保留，并以 LaTeX 语法呈现。
-
-## 金句引用
-摘录 3-8 条最有信息量或代表性的原话（必须逐字来自转写稿），每条格式：
-
-> 「原话」 —— [mm:ss]
-
-（时间戳取该句话所在转写分段的开始时间。）
+【补充要求】
+1. {title_instruction}
+2. 为章节/知识点标注视频时间点 [mm:ss]（取相关转写分段的开始时间；
+   超过 1 小时写作 [h:mm:ss]），便于回看定位。
+3. 数学公式必须保留，并以 LaTeX 语法呈现。
 
 {frame_block}
 【硬性约束】
-1. 只使用下方转写稿中实际出现的内容；禁止编造事实、数字、引语或时间戳。
+1. 只使用下方口播文稿中实际出现的内容；禁止编造事实、数字、引语或时间戳。
 2. 所有 [mm:ss] / [h:mm:ss] 时间戳必须来自转写分段的开始时间。
-3. 仅返回 Markdown 正文，不要代码块包裹。
+3. 仅返回 Markdown 正文，不要用 ``` 代码块包裹。
 
-视频分段（格式：开始时间 - 内容）：
+老师的口播文稿:
 
 ---
 {segment_text}
@@ -158,18 +160,17 @@ _OUTLINE_BLOCK = """
 这是同一视频更早部分的笔记中已经出现的章节标题：
 {outline}
 ===== 大纲结束 =====
-你的内容请沿用统一的标题风格：不要重复创建相同或同义的章节标题；新内容属于已有章节时并入该章节（可作子节），只有讨论全新主题时才新增章节；保持标题层级一致。「简介」「金句引用」「关键帧时间线」章节每个片段都可以输出，合并阶段会去重。"""
+你的内容请沿用统一的标题风格：不要重复创建相同或同义的章节标题；新内容属于已有章节时并入该章节（可作子节），只有讨论全新主题时才新增章节；保持标题层级一致。「关键帧时间线」章节每个片段都可以输出，合并阶段会去重。"""
 
-_MERGE_PROMPT = """你将收到多个来自同一视频的 Markdown 笔记片段
-（同一篇结构化笔记的不同部分），请合并成一份完整笔记：
+_MERGE_PROMPT = """你将收到多个来自同一视频的 Markdown 学习笔记片段
+（同一篇学习笔记的不同部分），请合并成一份完整笔记：
 - 只做合并与去重，不要发明新内容，禁止编造时间戳或引语
-- 保持标题层级与 Markdown 结构：# 标题 / ## 简介 / ## 分章节要点 / ## 金句引用 / ## 关键帧时间线
-- 相同或同义主题的章节合并为一个，保留最早出现的标题；
-  同一主题分散在多个片段中的内容按时间顺序组织到同一章节下
+- 相同或同义的知识点/章节合并为一个，保留最早出现的标题；
+  同一主题分散在多个片段中的内容按逻辑顺序组织到同一章节下
+- 表格保持表格格式（合并时去重行，不破坏表格结构）
 - 保留所有 [mm:ss] / [h:mm:ss] 时间戳标记
 - 原样保留 {frame:MM:SS} 图片标记行（不要改写、翻译或删除；插图位置由标记决定）
-- 「简介」保留信息最全的一份；「金句引用」汇总各片段引语并去重（保留时间戳）；
-  「关键帧时间线」只保留一份完整列表
+- 各片段的小结保留；「关键帧时间线」章节只保留一份完整列表
 - 保持中文输出，专有名词保留英文
 - 不要使用代码块包裹输出"""
 
@@ -573,9 +574,9 @@ class _NoteGPT(GatewayChokePoint, UniversalGPT):
         title = kwargs.get("title") or ""
         title_block = f"\n视频标题：\n{title}\n" if title else ""
         title_instruction = (
-            "（使用给定的视频标题作为 H1。）"
+            "H1 一级标题使用给定的视频标题。"
             if title
-            else "（H1 一级标题：基于转写内容自拟一个准确概括视频的标题。）"
+            else "H1 一级标题：基于口播内容自拟一个准确概括视频的标题。"
         )
         content = _NOTE_PROMPT_TEMPLATE.format(
             title_block=title_block,

@@ -424,6 +424,16 @@ def test_slides_prompt_vision_note():
     assert "候选帧图片" in vision and "画面内容" in vision
 
 
+def test_slides_prompt_structure_agnostic():
+    """2027-01-01: the note contract changed to the teaching-expert prompt
+    (no fixed 分章节要点/金句引用 sections) — the slides prompt must not
+    reference the old section names."""
+    text = slides_mod._build_prompt("笔记", "标题", [])
+    assert "分章节要点" not in text
+    assert "金句引用" not in text
+    assert "主要章节/知识主题" in text
+
+
 def test_load_frame_images_skips_missing(tmp_path, monkeypatch):
     gen = tmp_path / "gen"
     (gen / "frames").mkdir(parents=True)

@@ -3,6 +3,7 @@
  *  Blob 下载为 {任务标题}.md（auth header 走 axios 实例，普通 <a> 带不上）。 */
 import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 import { apiErrorMessage, downloadArtifact } from "../api/client";
 import { fetchArtifactText } from "../api/jobs";
@@ -91,7 +92,7 @@ export function NoteTab({
         className="prose prose-invert prose-sm max-w-none prose-headings:scroll-mt-20 prose-a:text-sky-400"
         data-testid="note-markdown"
       >
-        <ReactMarkdown>{markdown}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown}</ReactMarkdown>
       </article>
     </div>
   );

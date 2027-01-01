@@ -535,6 +535,31 @@ def test_facade_frames_meta_timeline_section(tmp_path, monkeypatch):
     assert "[00:12]" in prompt and "[01:05]" in prompt
 
 
+def test_facade_prompt_is_teaching_contract(tmp_path, monkeypatch):
+    """2027-01-01 operator prompt: the teaching-expert contract (knowledge
+    points, tables) + pipeline glue (title, constraints). The dict-
+    comprehension example must render with SINGLE braces — the template's
+    double braces are .format() escapes."""
+    transcript = _write_transcript("teach", tmp_path)
+    client = _stub_provider(
+        monkeypatch, FakeOpenAIClient([_FakeResponse("# 笔记\n正文")])
+    )
+    generate_note(_llm_cfg(tmp_path), transcript, None, threading.Event())
+    content = client.chat.completions.calls[0]["messages"][0]["content"]
+    text = (
+        content
+        if isinstance(content, str)
+        else "\n".join(
+            b.get("text", "") for b in content if b.get("type") == "text"
+        )
+    )
+    assert "教学专家" in text
+    assert "知识点提取" in text
+    assert "表格展示" in text
+    assert "{x: x**2 for x in range(5)}" in text
+    assert "{{" not in text  # no unescaped double braces leaked
+
+
 def test_facade_model_timeline_kept_when_present(tmp_path, monkeypatch):
     transcript = _write_transcript("timeline2", tmp_path)
     frames_meta = {
@@ -680,9 +705,10 @@ def test_long_transcript_chunks_and_merges(tmp_path, monkeypatch):
 
     calls = client.chat.completions.calls
     assert len(calls) == 3  # two chunk calls + one merge call
-    # Chunk calls carry the structured-note prompt; chunk 2 gets the outline
-    # of chunk 1's headings injected (vendored outline semantics).
-    assert "【输出结构】" in calls[0]["messages"][0]["content"]
+    # Chunk calls carry the teaching-expert note prompt (2027-01-01);
+    # chunk 2 gets the outline of chunk 1's headings injected (vendored
+    # outline semantics).
+    assert "教学专家" in calls[0]["messages"][0]["content"]
     assert "已生成的章节大纲" in calls[1]["messages"][0]["content"]
     # The merge call carries the facade's merge prompt (not the vendored one).
     assert calls[2]["messages"][0]["content"].startswith(notes_mod._MERGE_PROMPT)
