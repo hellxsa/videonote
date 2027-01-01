@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -272,8 +273,27 @@ def _frame_timeline_text(frame_refs: list[str]) -> str:
     return "\n".join(lines) if lines else "无"
 
 
+_EMBEDDED_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(data:[^)]*\)")
+
+
+def _strip_embedded_images(text: str) -> str:
+    """Drop base64 image payloads from illustrated notes (2027-01-01).
+
+    Illustrated notes embed keyframes as data URIs — hundreds of thousands
+    of tokens that overflowed the slides call (live: a 545k-token prompt
+    vs the gateway's 512k context, job 59412ebb). The LLM needs the note's
+    TEXT, not the pixels: each embedded image collapses to its alt label
+    (the ``MM:SS`` timestamp caption), keeping time_ref semantics intact.
+    """
+    return _EMBEDDED_IMAGE_RE.sub(lambda m: f"[{m.group(1)}]", text)
+
+
 def _load_note_text(note_path: Path) -> str:
-    """note.md content, with the stable ``note_missing`` failure."""
+    """note.md content, with the stable ``note_missing`` failure.
+
+    Embedded image payloads are stripped (see _strip_embedded_images) —
+    the slides call consumes the note's text, never its base64.
+    """
     try:
         text = Path(note_path).read_text(encoding="utf-8")
     except FileNotFoundError as exc:
@@ -285,7 +305,7 @@ def _load_note_text(note_path: Path) -> str:
         raise NoteMissingError(f"note.md 不可读：{exc}") from exc
     if not text.strip():
         raise NoteMissingError(f"note.md 为空：{note_path}")
-    return text
+    return _strip_embedded_images(text)
 
 
 def _strip_code_fence(text: str) -> str:

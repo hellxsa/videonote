@@ -456,3 +456,40 @@ def test_terminal_during_render_registers_nothing(make_job, monkeypatch, data_di
     job = _row(job_id)
     assert job.status is JobStatus.CANCELLED
     assert job.status_message == "Cancelled by user"
+
+
+# --- illustrated-note regression (2027-01-01, job 59412ebb) ------------------
+
+
+def test_strip_embedded_images_collapses_data_uris():
+    """Illustrated notes embed base64 keyframes; the slides call must
+    never see the payloads (live: a 545k-token prompt overflowed the
+    gateway's 512k context). Each image collapses to its alt label."""
+    from engine.slides import _strip_embedded_images
+
+    text = (
+        "# 标题\n\n![封面](data:image/jpeg;base64,AAAA)\n\n## 简介\n内容\n\n"
+        "**[00:32]**\n\n![关键帧 00:32](data:image/jpeg;base64,BBBB)\n"
+    )
+    out = _strip_embedded_images(text)
+    assert "data:" not in out
+    assert "base64" not in out
+    assert "[封面]" in out
+    assert "[关键帧 00:32]" in out
+    # Non-image markdown is untouched.
+    assert "# 标题" in out
+    assert "## 简介\n内容" in out
+
+
+def test_load_note_text_strips_illustrated_images(tmp_path):
+    from engine.slides import _load_note_text
+
+    note = tmp_path / "note.md"
+    note.write_text(
+        "# 笔记\n\n![封面](data:image/jpeg;base64,AAAA)\n\n## 简介\n内容\n",
+        encoding="utf-8",
+    )
+    text = _load_note_text(note)
+    assert "data:image" not in text
+    assert "[封面]" in text
+    assert "## 简介" in text
