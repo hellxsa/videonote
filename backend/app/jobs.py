@@ -659,6 +659,11 @@ def retry_job(job_id: str, user: CurrentUser, session: DbSession) -> dict:
     # Retry re-enters an active status: hold the same cap as creation so a
     # user cannot stack more concurrent jobs than the limit allows.
     check_concurrent_cap(session, user)
+    # A retry supersedes the previous failure: stale error fields would
+    # otherwise linger on a job that may well complete (2027-01-01 —
+    # observed: done jobs still carrying llm_gateway_unavailable).
+    job.error_code = None
+    job.error_detail = None
     job.set_status(JobStatus.PENDING, "Retried by user")
     session.flush()
     try:

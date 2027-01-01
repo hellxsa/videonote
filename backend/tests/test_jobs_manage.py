@@ -181,11 +181,22 @@ def test_retry_failed_back_to_pending_and_enqueued(client, auth_headers, session
     job_id = _make_url_job(client, headers_a)
     enqueue_mock.clear()
     _set_status(session, job_id, JobStatus.FAILED, "whisper exploded")
+    # Stale failure fields must not survive the retry (2027-01-01).
+    job = session.get(Job, job_id)
+    job.error_code = "worker_error"
+    job.error_detail = "RuntimeError: whisper exploded"
+    session.commit()
 
     resp = client.post(f"/api/jobs/{job_id}/retry", headers=headers_a)
     assert resp.status_code == 200
     assert resp.json()["status"] == "pending"
-    assert session.get(Job, job_id).status is JobStatus.PENDING
+    # The retry ran in the app's own session; drop this fixture session's
+    # identity-map copies so the assertions read the committed DB state.
+    session.expire_all()
+    row = session.get(Job, job_id)
+    assert row.status is JobStatus.PENDING
+    assert row.error_code is None
+    assert row.error_detail is None
     assert enqueue_mock == [("process_job", (job_id,), {"job_timeout": 600})]
 
 
